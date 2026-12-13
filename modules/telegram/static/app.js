@@ -13,8 +13,12 @@
   }
 
   window.addEventListener("message", (e) => {
-    if (e.data && e.data.type === "omnihub-theme" && e.data.theme) {
+    if (!e.data) return;
+    if (e.data.type === "omnihub-theme" && e.data.theme) {
       syncTelegramTheme(e.data.theme);
+    } else if (e.data.type === "omnihub-tab-hidden") {
+      const vid = document.getElementById("previewVideo");
+      if (vid && !vid.paused) vid.pause();
     }
   });
 
@@ -34,6 +38,8 @@
     downloads: [],
     eventSource: null,
     settings: null,
+    dialogsReqSeq: 0,
+    mediaReqSeq: 0,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -135,49 +141,55 @@
   }
 
   async function refreshAuthStatus() {
-    const auth = await api("/api/auth/status");
-    state.auth = auth;
-
     const badge = $("#cryptgBadge");
-    if (auth.cryptg_enabled) {
-      badge.className = "badge badge-ok";
-      badge.textContent = "⚡ Tăng tốc C/AES (cryptg)";
-    } else {
-      badge.className = "badge badge-warn";
-      badge.textContent = "⚠️ Chế độ Python thuần";
-    }
+    try {
+      const auth = await api("/api/auth/status");
+      state.auth = auth;
 
-    const ffBadge = $("#ffmpegBadge");
-    ffBadge.classList.remove("hidden");
-    if (auth.ffmpeg_enabled) {
-      ffBadge.className = "badge badge-ok";
-      ffBadge.textContent = "🎬 H.264 MP4 (FFmpeg)";
-    } else {
-      ffBadge.className = "badge badge-warn";
-      ffBadge.textContent = "⚠️ Thiếu FFmpeg (giữ codec gốc)";
-    }
-
-    if (auth.authorized) {
-      $("#authView").classList.add("hidden");
-      $("#workspaceView").classList.remove("hidden");
-      $("#userPill").classList.remove("hidden");
-      $("#logoutBtn").classList.remove("hidden");
-      $("#userName").textContent = auth.user?.name || "Đã đăng nhập";
-      await Promise.all([loadDialogs(), loadInitialDownloads()]);
-      connectSSE();
-    } else {
-      $("#workspaceView").classList.add("hidden");
-      $("#authView").classList.remove("hidden");
-      $("#userPill").classList.add("hidden");
-      $("#logoutBtn").classList.add("hidden");
-      disconnectSSE();
-
-      if (auth.configured) {
-        $("#configuredApiId").textContent = auth.api_id;
-        setAuthStep(2);
+      if (auth.cryptg_enabled) {
+        badge.className = "badge badge-ok";
+        badge.textContent = "⚡ Tăng tốc C/AES (cryptg)";
       } else {
-        setAuthStep(1);
+        badge.className = "badge badge-warn";
+        badge.textContent = "⚠️ Chế độ Python thuần";
       }
+
+      const ffBadge = $("#ffmpegBadge");
+      ffBadge.classList.remove("hidden");
+      if (auth.ffmpeg_enabled) {
+        ffBadge.className = "badge badge-ok";
+        ffBadge.textContent = "🎬 H.264 MP4 (FFmpeg)";
+      } else {
+        ffBadge.className = "badge badge-warn";
+        ffBadge.textContent = "⚠️ Thiếu FFmpeg (giữ codec gốc)";
+      }
+
+      if (auth.authorized) {
+        $("#authView").classList.add("hidden");
+        $("#workspaceView").classList.remove("hidden");
+        $("#userPill").classList.remove("hidden");
+        $("#logoutBtn").classList.remove("hidden");
+        $("#userName").textContent = auth.user?.name || "Đã đăng nhập";
+        await Promise.all([loadDialogs(), loadInitialDownloads()]);
+        connectSSE();
+      } else {
+        $("#workspaceView").classList.add("hidden");
+        $("#authView").classList.remove("hidden");
+        $("#userPill").classList.add("hidden");
+        $("#logoutBtn").classList.add("hidden");
+        disconnectSSE();
+
+        if (auth.configured) {
+          $("#configuredApiId").textContent = auth.api_id;
+          setAuthStep(2);
+        } else {
+          setAuthStep(1);
+        }
+      }
+    } catch (err) {
+      badge.className = "badge badge-danger";
+      badge.textContent = "Mất kết nối";
+      showAuthError(`Không kết nối được máy chủ Telegram cục bộ: ${err.message}`);
     }
   }
 
@@ -284,6 +296,7 @@
   // --- Browse Chats & Videos ---
 
   async function loadDialogs() {
+    const reqSeq = ++state.dialogsReqSeq;
     const search = $("#chatSearchInput").value.trim();
     const listEl = $("#chatList");
     listEl.innerHTML = `<div class="empty-state">Đang tải danh sách chat...</div>`;
@@ -291,9 +304,11 @@
       const data = await api(
         `/api/dialogs?search=${encodeURIComponent(search)}&filter=${encodeURIComponent(state.dialogFilter)}`
       );
+      if (reqSeq !== state.dialogsReqSeq) return;
       state.dialogs = data.items || [];
       renderDialogs();
     } catch (err) {
+      if (reqSeq !== state.dialogsReqSeq) return;
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
     }
   }
@@ -344,6 +359,8 @@
 
   async function fetchChatVideos(append) {
     if (!state.selectedChatId) return;
+    const reqSeq = ++state.mediaReqSeq;
+    const targetChatId = state.selectedChatId;
     const grid = $("#videoGrid");
     if (!append) {
       grid.innerHTML = `<div class="empty-state-lg">Đang tải danh sách ảnh &amp; video...</div>`;
@@ -354,10 +371,11 @@
 
     try {
       const data = await api(
-        `/api/chats/${state.selectedChatId}/media?limit=30&offset_id=${offset}&search=${encodeURIComponent(
+        `/api/chats/${targetChatId}/media?limit=30&offset_id=${offset}&search=${encodeURIComponent(
           search
         )}&include_docs=${includeDocs}&media_type=${encodeURIComponent(state.browseMediaType)}`
       );
+      if (reqSeq !== state.mediaReqSeq || targetChatId !== state.selectedChatId) return;
       $("#selectedChatTitle").textContent = data.chat_title || "Kênh / Nhóm";
       $("#selectedChatBadge").classList.toggle("hidden", !data.restricted);
 
@@ -370,6 +388,7 @@
         updateBrowseSelectedButton();
       });
     } catch (err) {
+      if (reqSeq !== state.mediaReqSeq || targetChatId !== state.selectedChatId) return;
       grid.innerHTML = `<div class="empty-state-lg">${escapeHtml(err.message)}</div>`;
     }
   }
@@ -570,7 +589,7 @@
         msgs.push(`Bỏ qua ${nonMedia} tin nhắn không phải video/ảnh.`);
       }
       if (data.errors && data.errors.length) {
-        msgs.push(`<br/><span style="color:#f87171">${data.errors.map(escapeHtml).join("<br/>")}</span>`);
+        msgs.push(`<br/><span style="color:var(--danger)">${data.errors.map(escapeHtml).join("<br/>")}</span>`);
       }
       fb.innerHTML = msgs.join(" ");
 
@@ -584,7 +603,7 @@
         switchTab("queue");
       }
     } catch (err) {
-      fb.innerHTML = `<span style="color:#f87171">${escapeHtml(err.message)}</span>`;
+      fb.innerHTML = `<span style="color:var(--danger)">${escapeHtml(err.message)}</span>`;
     }
   }
 

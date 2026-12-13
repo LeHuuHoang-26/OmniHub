@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 from core.paths import LOG_PATH, WEB_DIR, ensure_base_dirs
 from core.resource_manager import resource_manager
 from core.win_job import get_job_object
+from modules.bot.manager import bot_manager
+from modules.bot.router import router as bot_router
 from modules.companion.controller import companion_controller
 from modules.companion.router import router as companion_router
 from modules.facebook.downloader import fb_manager
@@ -35,6 +37,7 @@ resource_manager.bind(
     tg_downloader=download_manager,
     fb_manager=fb_manager,
     fb_preview_service=fb_preview_service,
+    bot_manager=bot_manager,
     companion_controller=companion_controller,
 )
 
@@ -59,11 +62,13 @@ async def lifespan(_app: FastAPI):
     await download_manager.start()
     if resource_manager.config.companion_enabled:
         await companion_controller.start()
+    await bot_manager.start_autostart_bots()
     resource_manager.start_watchdog()
     try:
         yield
     finally:
         await resource_manager.stop_watchdog()
+        await bot_manager.stop_all()
         await companion_controller.stop()
         await fb_manager.stop_all()
         await fb_preview_service.close()
@@ -106,6 +111,7 @@ app.include_router(telegram_router)
 app.include_router(facebook_router)
 app.include_router(lumiscan_router)
 app.include_router(companion_router)
+app.include_router(bot_router)
 
 
 # --- Hub & AI Schemas ---

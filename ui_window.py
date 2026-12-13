@@ -92,16 +92,26 @@ class HubDesktopApi:
             return []
         type_map = {
             "images": ("Ảnh thời khóa biểu (*.png;*.jpg;*.jpeg;*.webp;*.bmp)", "Tất cả file (*.*)"),
-            "excel": ("File Excel / CSV (*.xlsx;*.xlsm;*.csv)", "Tất cả file (*.*)"),
+            "excel": ("File Excel CSV (*.xlsx;*.xlsm;*.csv)", "Tất cả file (*.*)"),
             "cookies": ("Cookies file (*.txt)", "Tất cả file (*.*)"),
+            "bot": ("File Bot (*.py;*.pyw;*.bat;*.cmd;*.ps1;*.js;*.ts;*.exe)", "Tất cả file (*.*)"),
             "all": ("Tất cả file (*.*)",),
         }
-        result = win.create_file_dialog(
-            _dialog_const("OPEN"),
-            directory=os.path.expanduser("~"),
-            allow_multiple=bool(allow_multiple),
-            file_types=type_map.get(kind, type_map["all"]),
-        )
+        filters = type_map.get(kind, type_map["all"])
+        try:
+            result = win.create_file_dialog(
+                _dialog_const("OPEN"),
+                directory=os.path.expanduser("~"),
+                allow_multiple=bool(allow_multiple),
+                file_types=filters,
+            )
+        except Exception:
+            result = win.create_file_dialog(
+                _dialog_const("OPEN"),
+                directory=os.path.expanduser("~"),
+                allow_multiple=bool(allow_multiple),
+                file_types=("Tất cả file (*.*)",),
+            )
         if not result:
             return []
         return [str(p) for p in result] if isinstance(result, (list, tuple)) else [str(result)]

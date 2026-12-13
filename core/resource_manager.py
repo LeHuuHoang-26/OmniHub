@@ -160,6 +160,7 @@ class ResourceManager:
         self.tg_downloader: Any = None
         self.fb_manager: Any = None
         self.fb_preview_service: Any = None
+        self.bot_manager: Any = None
         self.companion_controller: Any = None
         self.ui_controller: Any = None
 
@@ -175,6 +176,7 @@ class ResourceManager:
         tg_downloader: Any = None,
         fb_manager: Any = None,
         fb_preview_service: Any = None,
+        bot_manager: Any = None,
         companion_controller: Any = None,
         ui_controller: Any = None,
     ) -> None:
@@ -190,6 +192,8 @@ class ResourceManager:
             self.fb_manager = fb_manager
         if fb_preview_service is not None:
             self.fb_preview_service = fb_preview_service
+        if bot_manager is not None:
+            self.bot_manager = bot_manager
         if companion_controller is not None:
             self.companion_controller = companion_controller
         if ui_controller is not None:
@@ -346,6 +350,10 @@ class ResourceManager:
             },
             "facebook": {
                 "active_jobs": fb_active_jobs,
+            },
+            "bots": {
+                "running": int(self.bot_manager.active_count()) if self.bot_manager else 0,
+                "total": int(self.bot_manager.total_count()) if self.bot_manager else 0,
             },
             "storage": {
                 "tg_cache_mb": round(tg_cache_bytes / (1024 * 1024), 2),

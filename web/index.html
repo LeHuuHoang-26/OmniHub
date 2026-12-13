@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OmniHub</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <div id="hubShell" class="hub-shell" data-active-tab="lumiscan">
@@ -58,6 +58,14 @@
             <path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-2 .9-2 2v3.8h1.5a2.5 2.5 0 0 1 0 5H2V20c0 1.1.9 2 2 2h3.8v-1.5a2.5 2.5 0 0 1 5 0V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/>
           </svg>
           <span>Extension</span>
+        </button>
+
+        <button class="rail-btn" data-tab="bot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="4" y="8" width="16" height="12" rx="3"/>
+            <path d="M12 4v4M9 13h.01M15 13h.01M9 17h6"/>
+          </svg>
+          <span>Bot</span>
         </button>
 
         <button class="rail-btn" data-tab="system">
@@ -214,6 +222,71 @@
           </div>
         </section>
 
+        <!-- Panel: Background Bot Runner (Bento Studio) -->
+        <section id="panel-bot" class="hub-panel native-panel bot-workspace">
+          <div class="bot-topbar">
+            <div class="bot-title-group">
+              <h1>Bot chạy ngầm</h1>
+              <div class="bot-kpi-strip">
+                <span class="bot-kpi-pill"><span id="botKpiDot" class="dot"></span><strong id="botKpiRunning">0</strong> đang chạy</span>
+                <span class="bot-kpi-pill"><strong id="botKpiRam">0 MB</strong> RAM</span>
+                <span class="bot-kpi-pill"><strong id="botKpiTotal">0</strong> bot</span>
+              </div>
+            </div>
+            <div class="header-actions">
+              <button id="botRefreshBtn" class="btn btn-secondary btn-sm" type="button">Làm mới</button>
+              <button id="botStopAllBtn" class="btn btn-danger btn-sm" type="button" disabled>Tắt tất cả</button>
+            </div>
+          </div>
+
+          <div class="bot-bento">
+            <div class="bot-col-left">
+              <div class="card bot-launch-card">
+                <div id="botLaunchGrid" class="bot-launch-grid">
+                  <input id="botPathInput" type="text" class="input bot-path-input" placeholder="Đường dẫn tệp bot (.py, .bat, .ps1, .js, .exe)..." />
+                  <button id="botPickFileBtn" class="btn btn-ghost btn-sm hidden" type="button">Chọn...</button>
+                  <button id="botAddStartBtn" class="btn btn-primary btn-sm" type="button">Chạy ngay</button>
+                  <input id="botNameInput" type="text" class="input" placeholder="Tên bot" />
+                  <input id="botArgsInput" type="text" class="input" placeholder="Tham số" />
+                  <label class="bot-switch-pill">
+                    <input id="botAutoStartChk" type="checkbox" />
+                    <span>Tự chạy</span>
+                  </label>
+                  <button id="botAddBtn" class="btn btn-secondary btn-sm" type="button">Lưu</button>
+                </div>
+              </div>
+
+              <div class="card bot-fleet-card">
+                <div class="card-head">
+                  <h3>Danh sách Bot</h3>
+                  <span id="botFleetBadge" class="badge">0</span>
+                </div>
+                <div id="botList" class="bot-fleet-list">
+                  <div class="empty-msg">Chưa có bot nào được thêm.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bot-col-right">
+              <div class="card bot-console-card">
+                <div class="card-head">
+                  <div class="bot-console-title-wrap">
+                    <span id="botConsoleDot" class="dot"></span>
+                    <h3 id="botConsoleTitle">Console</h3>
+                  </div>
+                  <div class="fb-btn-group">
+                    <select id="botLogSelect" class="select select-sm"></select>
+                    <button id="botRefreshLogBtn" class="btn btn-ghost btn-sm" type="button">Tải lại</button>
+                    <button id="botClearLogBtn" class="btn btn-ghost btn-sm" type="button">Xóa</button>
+                  </div>
+                </div>
+                <pre id="botLogViewer" class="log-viewer bot-console-pre">(Chọn một bot để xem log trực tiếp)</pre>
+                <div id="botConsoleMeta" class="bot-console-foot">Chưa chọn bot</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- Panel: System Governance & Local AI -->
         <section id="panel-system" class="hub-panel native-panel">
           <div class="panel-header">
@@ -229,49 +302,129 @@
           <div class="telemetry-cards" id="sysTelemetryCards"></div>
 
           <div class="panel-grid">
-            <div class="card">
+            <div class="card sys-config-card">
               <div class="card-head">
                 <h3>Cấu hình kiểm soát tài nguyên</h3>
                 <button id="sysSaveConfigBtn" class="btn btn-primary btn-sm" type="button">Lưu cấu hình</button>
               </div>
               <div class="config-grid">
                 <div class="field-col">
-                  <label class="field-label" for="cfgMaxDl">Số tải đồng thời tối đa (1-4)</label>
-                  <input id="cfgMaxDl" type="number" min="1" max="4" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgMaxDl">Số tải đồng thời</label>
+                    <span class="cfg-hint">1–4</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgMaxDl" type="number" min="1" max="4" step="1" class="num-input" />
+                    <span class="num-unit">luồng</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgMaxFf">Số FFmpeg đồng thời (1-2)</label>
-                  <input id="cfgMaxFf" type="number" min="1" max="2" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgMaxFf">FFmpeg đồng thời</label>
+                    <span class="cfg-hint">1–2</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgMaxFf" type="number" min="1" max="2" step="1" class="num-input" />
+                    <span class="num-unit">luồng</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgOcrTtl">Tự tắt OCR sau rảnh (giây)</label>
-                  <input id="cfgOcrTtl" type="number" min="30" max="1800" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgOcrTtl">Tự tắt OCR sau rảnh</label>
+                    <span class="cfg-hint">30–1800</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgOcrTtl" type="number" min="30" max="1800" step="30" class="num-input" />
+                    <span class="num-unit">giây</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgAiTtl">Tự tắt AI sau rảnh (giây)</label>
-                  <input id="cfgAiTtl" type="number" min="30" max="1800" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgAiTtl">Tự tắt AI sau rảnh</label>
+                    <span class="cfg-hint">30–1800</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgAiTtl" type="number" min="30" max="1800" step="30" class="num-input" />
+                    <span class="num-unit">giây</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgTgIdle">Ngắt Telegram sau rảnh (giây)</label>
-                  <input id="cfgTgIdle" type="number" min="60" max="3600" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgTgIdle">Ngắt Telegram sau rảnh</label>
+                    <span class="cfg-hint">60–3600</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgTgIdle" type="number" min="60" max="3600" step="30" class="num-input" />
+                    <span class="num-unit">giây</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgCacheMb">Giới hạn cache Telegram (MB)</label>
-                  <input id="cfgCacheMb" type="number" min="20" max="1000" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgCacheMb">Giới hạn cache Telegram</label>
+                    <span class="cfg-hint">20–1000</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgCacheMb" type="number" min="20" max="1000" step="20" class="num-input" />
+                    <span class="num-unit">MB</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgVramGuard">VRAM Guard tối thiểu cho GPU (MB)</label>
-                  <input id="cfgVramGuard" type="number" min="1000" max="16000" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgVramGuard">VRAM Guard GPU tối thiểu</label>
+                    <span class="cfg-hint">1000–16000</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgVramGuard" type="number" min="1000" max="16000" step="200" class="num-input" />
+                    <span class="num-unit">MB</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="field-col">
-                  <label class="field-label" for="cfgCpuThreads">Số luồng CPU nếu AI fallback</label>
-                  <input id="cfgCpuThreads" type="number" min="1" max="16" class="input" />
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgCpuThreads">Luồng CPU khi AI fallback</label>
+                    <span class="cfg-hint">1–16</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgCpuThreads" type="number" min="1" max="16" step="1" class="num-input" />
+                    <span class="num-unit">luồng</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
                 </div>
               </div>
               <div class="sys-inline-actions">
-                <button id="sysPruneCacheBtn" class="btn btn-ghost btn-sm" type="button">Dọn cache Telegram ngay</button>
-                <button id="sysUnloadOcrBtn" class="btn btn-ghost btn-sm" type="button">Tắt OCR Worker</button>
-                <button id="sysUnloadAiBtn" class="btn btn-ghost btn-sm" type="button">Tắt AI Worker</button>
+                <button id="sysPruneCacheBtn" class="btn btn-secondary btn-sm" type="button">Dọn cache Telegram ngay</button>
+                <button id="sysUnloadOcrBtn" class="btn btn-secondary btn-sm" type="button">Tắt OCR Worker</button>
+                <button id="sysUnloadAiBtn" class="btn btn-secondary btn-sm" type="button">Tắt AI Worker</button>
               </div>
             </div>
 
@@ -298,11 +451,12 @@
       <!-- Compact Bottom Resource Bar -->
       <footer class="hub-statusbar">
         <div class="status-pills">
-          <span class="st-pill"><span class="dot dot-ok"></span> RAM: <strong id="sbDaemonRam">-- MB</strong></span>
-          <span class="st-pill"><span id="sbCompDot" class="dot"></span> Extension: <strong id="sbCompText">--</strong></span>
-          <span class="st-pill"><span id="sbOcrDot" class="dot"></span> OCR: <strong id="sbOcrText">Ngủ</strong></span>
-          <span class="st-pill"><span id="sbAiDot" class="dot"></span> AI: <strong id="sbAiText">Ngủ</strong></span>
-          <span class="st-pill"><span id="sbTgDot" class="dot"></span> Telegram: <strong id="sbTgText">Ngắt</strong></span>
+          <span class="st-pill"><span class="dot dot-ok"></span> RAM <strong id="sbDaemonRam">-- MB</strong></span>
+          <span class="st-pill"><span id="sbCompDot" class="dot"></span> Ext <strong id="sbCompText">--</strong></span>
+          <span class="st-pill"><span id="sbOcrDot" class="dot"></span> OCR <strong id="sbOcrText">Ngủ</strong></span>
+          <span class="st-pill"><span id="sbAiDot" class="dot"></span> AI <strong id="sbAiText">Ngủ</strong></span>
+          <span class="st-pill"><span id="sbTgDot" class="dot"></span> TG <strong id="sbTgText">Ngắt</strong></span>
+          <span id="sbBotPill" class="st-pill clickable"><span id="sbBotDot" class="dot"></span> Bot <strong id="sbBotText">0</strong></span>
         </div>
         <div class="status-actions">
           <button id="sbReleaseBtn" class="sb-btn" type="button">Giải phóng RAM</button>
@@ -340,6 +494,6 @@
   </div>
 
   <div id="hubToast" class="hub-toast-container"></div>
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

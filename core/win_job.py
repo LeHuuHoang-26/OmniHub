@@ -23,6 +23,9 @@ _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SW_RESTORE = 9
+_TH32CS_SNAPPROCESS = 0x00000002
+_STILL_ACTIVE = 259
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value if IS_WINDOWS else -1
 
 _GPU_CACHE: tuple[float, dict[str, Any]] | None = None
 
@@ -80,6 +83,20 @@ if IS_WINDOWS:
             ("PeakPagefileUsage", ctypes.c_size_t),
         ]
 
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
     _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     _kernel32.SetInformationJobObject.argtypes = [
@@ -99,6 +116,16 @@ if IS_WINDOWS:
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
     _kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32FirstW.restype = wintypes.BOOL
+    _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = wintypes.BOOL
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateProcess.restype = wintypes.BOOL
 
     _psapi.GetProcessMemoryInfo.argtypes = [
         wintypes.HANDLE,
@@ -197,6 +224,84 @@ def get_process_ram_mb(pid: int | None) -> float:
         return 0.0
     except Exception:
         return 0.0
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def list_descendant_pids(root_pid: int | None) -> list[int]:
+    """Return all child/grandchild PIDs of root_pid (excluding root_pid itself)."""
+    if not IS_WINDOWS or not root_pid:
+        return []
+    snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return []
+    children_map: dict[int, list[int]] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                pid = int(entry.th32ProcessID)
+                ppid = int(entry.th32ParentProcessID)
+                children_map.setdefault(ppid, []).append(pid)
+                if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    except Exception:
+        return []
+    finally:
+        _kernel32.CloseHandle(snap)
+
+    descendants: list[int] = []
+    seen = {int(root_pid)}
+    queue = [int(root_pid)]
+    while queue:
+        parent = queue.pop(0)
+        for child in children_map.get(parent, ()):
+            if child not in seen:
+                seen.add(child)
+                descendants.append(child)
+                queue.append(child)
+    return descendants
+
+
+def get_process_tree_ram_mb(root_pid: int | None) -> float:
+    """Return total working set RAM in MB across root_pid and its descendants."""
+    if not IS_WINDOWS or not root_pid:
+        return 0.0
+    pids = [int(root_pid), *list_descendant_pids(root_pid)]
+    total = sum(get_process_ram_mb(p) for p in pids)
+    return round(total, 1)
+
+
+def is_pid_running(pid: int | None) -> bool:
+    """Return True if a Windows process with the given PID is still active."""
+    if not IS_WINDOWS or not pid:
+        return False
+    handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return int(code.value) == _STILL_ACTIVE
+        return False
+    except Exception:
+        return False
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def kill_pid_win(pid: int | None) -> bool:
+    """Forcibly terminate a Windows process by PID."""
+    if not IS_WINDOWS or not pid:
+        return False
+    handle = _kernel32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        return bool(_kernel32.TerminateProcess(handle, 1))
+    except Exception:
+        return False
     finally:
         _kernel32.CloseHandle(handle)
 

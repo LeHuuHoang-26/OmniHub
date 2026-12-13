@@ -303,6 +303,7 @@ def run_daemon(start_minimized: bool = False, initial_tab: str | None = None) ->
             pystray.MenuItem("LumiScan (Lịch học)", lambda _i, _m: open_tab("lumiscan")),
             pystray.MenuItem("Telegram Downloader", lambda _i, _m: open_tab("telegram")),
             pystray.MenuItem("Facebook Downloader", lambda _i, _m: open_tab("facebook")),
+            pystray.MenuItem("Bot chạy ngầm", lambda _i, _m: open_tab("bot")),
             pystray.MenuItem("Hệ thống & AI Local", lambda _i, _m: open_tab("system")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(

@@ -20,6 +20,8 @@
     activeView: "timetable",
     selectedWeek: 0, // 0 = all weeks
     timetableFit: true,
+    lastFitRowHeight: null,
+    lastFitCols: 0,
     captureRequestId: 0,
     excelRequestId: 0,
     imgPreviewVisible: true,
@@ -255,6 +257,25 @@
     $$(".view").forEach((v) => {
       v.classList.toggle("active", v.id === `view-${viewName}`);
     });
+    if (viewName === "timetable" && state.app) {
+      requestAnimationFrame(() => {
+        if (typeof renderTimetable === "function") {
+          const wrap = $("#timetableWrap");
+          if (wrap && wrap.clientHeight > 120 && state.timetableFit) {
+            const profile = state.app.active_profile;
+            const courses = profile?.courses || [];
+            let maxPeriod = 10;
+            courses.forEach((c) => {
+              (c.sessions || []).forEach((s) => {
+                if (s.end_period > maxPeriod) maxPeriod = Math.min(13, s.end_period);
+              });
+            });
+            const nextH = computeFitRowHeight(wrap, maxPeriod, Boolean(state.selectedWeek));
+            if (nextH !== state.lastFitRowHeight) renderTimetable();
+          }
+        }
+      });
+    }
   }
 
   function hexToHsl(hex) {
@@ -423,6 +444,15 @@
     return `${dd}/${mm}`;
   }
 
+  function computeFitRowHeight(wrap, maxPeriod, hasWeekDate) {
+    const breakCount = (maxPeriod >= 6 ? 1 : 0) + (maxPeriod >= 11 ? 1 : 0);
+    const wrapH = (wrap && wrap.clientHeight > 120) ? wrap.clientHeight : Math.max(420, window.innerHeight - 135);
+    const headerH = hasWeekDate ? 54 : 46;
+    const breakH = 22;
+    const avail = wrapH - headerH - breakCount * breakH - 6;
+    return Math.max(36, Math.min(72, Math.floor(avail / Math.max(1, maxPeriod))));
+  }
+
   function renderTimetable() {
     const profile = state.app.active_profile;
     const settings = state.app.settings;
@@ -489,12 +519,15 @@
     }
 
     if (courses.length === 0) {
+      $("#view-timetable").classList.remove("is-fit-view");
       $("#timetableEmpty").classList.remove("hidden");
       $("#timetableWrap").classList.add("hidden");
+      state.lastFitRowHeight = null;
       return;
     }
     $("#timetableEmpty").classList.add("hidden");
     $("#timetableWrap").classList.remove("hidden");
+    $("#view-timetable").classList.toggle("is-fit-view", Boolean(state.timetableFit));
 
     const hasSunday = Boolean(settings.show_sunday) || courses.some((c) => (c.sessions || []).some((s) => s.day === 8));
     const days = hasSunday ? [2, 3, 4, 5, 6, 7, 8] : [2, 3, 4, 5, 6, 7];
@@ -514,11 +547,12 @@
     let rowHeight = 62;
     let breakH = 28;
     if (state.timetableFit) {
-      const wrapH = (wrap && wrap.clientHeight > 120) ? wrap.clientHeight : Math.max(420, window.innerHeight - 135);
-      const headerH = 42;
       breakH = 22;
-      const avail = wrapH - headerH - breakCount * breakH - 4;
-      rowHeight = Math.max(36, Math.min(72, Math.floor(avail / Math.max(1, maxPeriod))));
+      rowHeight = computeFitRowHeight(wrap, maxPeriod, Boolean(state.selectedWeek));
+      state.lastFitRowHeight = rowHeight;
+      state.lastFitCols = days.length;
+    } else {
+      state.lastFitRowHeight = null;
     }
     grid.style.setProperty("--tt-row-h", `${rowHeight}px`);
     grid.classList.toggle("is-fit", state.timetableFit);
@@ -537,7 +571,9 @@
       rowDefs.push(`${rowHeight}px`);
     }
 
-    grid.style.gridTemplateColumns = `88px repeat(${days.length}, minmax(108px, 1fr))`;
+    grid.style.gridTemplateColumns = state.timetableFit
+      ? `84px repeat(${days.length}, minmax(88px, 1fr))`
+      : `88px repeat(${days.length}, minmax(108px, 1fr))`;
     grid.style.gridTemplateRows = rowDefs.join(" ");
 
     let html = '<div class="tt-corner" style="grid-column:1;grid-row:1">Tiết học</div>';
@@ -1665,25 +1701,44 @@
     );
 
     $("#profileSelect").addEventListener("change", async (e) => {
-      state.app = await api().switch_profile(e.target.value);
-      state.selectedWeek = 0;
-      renderAll();
+      try {
+        state.app = await api().switch_profile(e.target.value);
+        state.selectedWeek = 0;
+        renderAll();
+      } catch (err) {
+        showToast(`Lỗi chuyển hồ sơ: ${(err && err.message) || err}`, "error");
+      }
     });
 
     $("#btnNewProfile").addEventListener("click", () => {
       $("#newProfileName").value = "";
       $("#newProfileWeek1").value = "";
       $("#profileModal").classList.remove("hidden");
+      $("#newProfileName").focus();
     });
     $("#btnCloseProfileModal").addEventListener("click", () => $("#profileModal").classList.add("hidden"));
     $("#btnCancelProfileModal").addEventListener("click", () => $("#profileModal").classList.add("hidden"));
-    $("#btnConfirmNewProfile").addEventListener("click", async () => {
-      const name = $("#newProfileName").value.trim() || "Học kỳ mới";
-      const w1 = $("#newProfileWeek1").value;
-      state.app = await api().create_profile(name, w1);
-      $("#profileModal").classList.add("hidden");
-      renderAll();
-      showToast(`Đã tạo lịch "${name}"`, "success");
+    $("#profileModal").addEventListener("click", (e) => {
+      if (e.target === $("#profileModal")) $("#profileModal").classList.add("hidden");
+    });
+    const submitNewProfile = async () => {
+      try {
+        const name = $("#newProfileName").value.trim() || "Học kỳ mới";
+        const w1 = $("#newProfileWeek1").value;
+        state.app = await api().create_profile(name, w1);
+        $("#profileModal").classList.add("hidden");
+        renderAll();
+        showToast(`Đã tạo lịch "${name}"`, "success");
+      } catch (err) {
+        showToast(`Lỗi tạo hồ sơ: ${(err && err.message) || err}`, "error");
+      }
+    };
+    $("#btnConfirmNewProfile").addEventListener("click", submitNewProfile);
+    $("#newProfileName").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitNewProfile();
+      }
     });
 
     // Timetable controls
@@ -1702,6 +1757,15 @@
     });
     $("#btnCloseAiModal").addEventListener("click", () => $("#aiAskModal").classList.add("hidden"));
     $("#btnCancelAiModal").addEventListener("click", () => $("#aiAskModal").classList.add("hidden"));
+    $("#aiAskModal").addEventListener("click", (e) => {
+      if (e.target === $("#aiAskModal")) $("#aiAskModal").classList.add("hidden");
+    });
+    $("#aiQuestionInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.ctrlKey) {
+        e.preventDefault();
+        $("#btnSubmitAiAsk").click();
+      }
+    });
     $("#btnSubmitAiAsk").addEventListener("click", async () => {
       const q = ($("#aiQuestionInput").value || "").trim();
       if (!q) {
@@ -1756,9 +1820,22 @@
 
     let resizeTimer = null;
     const scheduleFitRerender = () => {
-      if (!state.timetableFit || state.activeView !== "timetable" || !state.app) return;
+      if (!state.timetableFit || state.activeView !== "timetable" || !state.app || document.hidden) return;
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => renderTimetable(), 80);
+      resizeTimer = setTimeout(() => {
+        const wrap = $("#timetableWrap");
+        if (!wrap || wrap.clientHeight < 120 || wrap.clientWidth < 180) return;
+        const courses = state.app?.active_profile?.courses || [];
+        if (!courses.length) return;
+        let maxPeriod = 10;
+        courses.forEach((c) => {
+          (c.sessions || []).forEach((s) => {
+            if (s.end_period > maxPeriod) maxPeriod = Math.min(13, s.end_period);
+          });
+        });
+        const nextH = computeFitRowHeight(wrap, maxPeriod, Boolean(state.selectedWeek));
+        if (nextH !== state.lastFitRowHeight) renderTimetable();
+      }, 80);
     };
     window.addEventListener("resize", scheduleFitRerender);
     if (typeof ResizeObserver !== "undefined" && $("#timetableWrap")) {
@@ -1999,7 +2076,12 @@
       if (e.target === $("#imageLightbox")) closeImageLightbox();
     });
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeImageLightbox();
+      if (e.key === "Escape") {
+        closeImageLightbox();
+        $("#courseModal").classList.add("hidden");
+        $("#profileModal").classList.add("hidden");
+        $("#aiAskModal").classList.add("hidden");
+      }
     });
     $("#btnAiFixCapture").addEventListener("click", async () => {
       if (!state.reviewCourses.length) {
@@ -2115,6 +2197,9 @@
     $("#btnAddManualCourse").addEventListener("click", () => openCourseModal(null));
     $("#btnCloseCourseModal").addEventListener("click", () => $("#courseModal").classList.add("hidden"));
     $("#btnCancelCourseModal").addEventListener("click", () => $("#courseModal").classList.add("hidden"));
+    $("#courseModal").addEventListener("click", (e) => {
+      if (e.target === $("#courseModal")) $("#courseModal").classList.add("hidden");
+    });
     $("#btnAddSessionRow").addEventListener("click", () => {
       state.editingSessions.push({ day: 2, start_period: 1, end_period: 2, room: "" });
       renderModalSessions();
@@ -2136,17 +2221,25 @@
         sessions: state.editingSessions,
         color: state.editingColor,
       };
-      state.app = await api().upsert_course(state.app.active_profile.id, payload);
-      $("#courseModal").classList.add("hidden");
-      renderAll();
-      showToast("Đã lưu học phần!", "success");
+      try {
+        state.app = await api().upsert_course(state.app.active_profile.id, payload);
+        $("#courseModal").classList.add("hidden");
+        renderAll();
+        showToast("Đã lưu học phần!", "success");
+      } catch (err) {
+        showToast(`Lỗi lưu học phần: ${(err && err.message) || err}`, "error");
+      }
     });
     $("#btnModalDeleteCourse").addEventListener("click", async () => {
       if (!state.editingCourseId) return;
-      state.app = await api().delete_course(state.app.active_profile.id, state.editingCourseId);
-      $("#courseModal").classList.add("hidden");
-      renderAll();
-      showToast("Đã xóa học phần.");
+      try {
+        state.app = await api().delete_course(state.app.active_profile.id, state.editingCourseId);
+        $("#courseModal").classList.add("hidden");
+        renderAll();
+        showToast("Đã xóa học phần.");
+      } catch (err) {
+        showToast(`Lỗi xóa học phần: ${(err && err.message) || err}`, "error");
+      }
     });
 
     // Display scale & Sunday settings (theme is controlled centrally by OmniHub main rail)
@@ -2154,7 +2247,12 @@
       btn.addEventListener("click", async () => {
         const val = Number(btn.dataset.scale || 1);
         const applied = applyScale(val);
-        state.app = await api().update_settings({ ui_scale: applied });
+        requestAnimationFrame(() => renderTimetable());
+        try {
+          state.app = await api().update_settings({ ui_scale: applied });
+        } catch (err) {
+          showToast(`Lỗi lưu tỷ lệ: ${(err && err.message) || err}`, "error");
+        }
       });
     });
     window.addEventListener("keydown", async (e) => {
@@ -2173,58 +2271,91 @@
       if (nextScale !== null) {
         e.preventDefault();
         const applied = applyScale(nextScale);
-        state.app = await api().update_settings({ ui_scale: applied });
-        showToast(`Tỷ lệ hiển thị: ${Math.round(applied * 100)}%`);
+        requestAnimationFrame(() => renderTimetable());
+        try {
+          state.app = await api().update_settings({ ui_scale: applied });
+          showToast(`Tỷ lệ hiển thị: ${Math.round(applied * 100)}%`);
+        } catch (err) {
+          showToast(`Lỗi lưu tỷ lệ: ${(err && err.message) || err}`, "error");
+        }
       }
     });
     $("#chkShowSunday").addEventListener("change", async (e) => {
-      state.app = await api().update_settings({ show_sunday: e.target.checked });
-      renderTimetable();
+      try {
+        state.app = await api().update_settings({ show_sunday: e.target.checked });
+        renderTimetable();
+      } catch (err) {
+        showToast(`Lỗi cập nhật cài đặt: ${(err && err.message) || err}`, "error");
+      }
     });
     const chkFit = $("#chkFitTimetable");
     if (chkFit) {
       chkFit.addEventListener("change", async (e) => {
         state.timetableFit = Boolean(e.target.checked);
-        state.app = await api().update_settings({ timetable_fit: state.timetableFit });
-        renderTimetable();
+        try {
+          state.app = await api().update_settings({ timetable_fit: state.timetableFit });
+          renderTimetable();
+        } catch (err) {
+          showToast(`Lỗi cập nhật cài đặt: ${(err && err.message) || err}`, "error");
+        }
       });
     }
     $("#btnSaveProfileMeta").addEventListener("click", async () => {
-      const name = $("#setProfileName").value.trim();
-      const w1 = $("#setWeek1Monday").value;
-      state.app = await api().update_profile_meta(state.app.active_profile.id, name, w1);
-      renderAll();
-      showToast("Đã lưu thông tin học kỳ!", "success");
+      try {
+        const name = $("#setProfileName").value.trim();
+        const w1 = $("#setWeek1Monday").value;
+        state.app = await api().update_profile_meta(state.app.active_profile.id, name, w1);
+        renderAll();
+        showToast("Đã lưu thông tin học kỳ!", "success");
+      } catch (err) {
+        showToast(`Lỗi lưu học kỳ: ${(err && err.message) || err}`, "error");
+      }
     });
     $("#btnExportJsonBackup").addEventListener("click", async () => {
-      const res = await api().export_file(state.app.active_profile.id, "json");
-      if (res && !res.cancelled) showToast("Đã sao lưu file JSON!", "success");
+      try {
+        const res = await api().export_file(state.app.active_profile.id, "json");
+        if (res && !res.cancelled) showToast("Đã sao lưu file JSON!", "success");
+      } catch (err) {
+        showToast(`Lỗi sao lưu JSON: ${(err && err.message) || err}`, "error");
+      }
     });
     $("#btnDeleteProfile").addEventListener("click", async () => {
-      const res = await api().delete_profile(state.app.active_profile.id);
-      if (res.error) {
-        showToast(res.error, "error");
-        return;
+      try {
+        const res = await api().delete_profile(state.app.active_profile.id);
+        if (res.error) {
+          showToast(res.error, "error");
+          return;
+        }
+        state.app = res;
+        state.selectedWeek = 0;
+        renderAll();
+        showToast("Đã xóa hồ sơ.");
+      } catch (err) {
+        showToast(`Lỗi xóa hồ sơ: ${(err && err.message) || err}`, "error");
       }
-      state.app = res;
-      state.selectedWeek = 0;
-      renderAll();
-      showToast("Đã xóa hồ sơ.");
     });
     $("#btnResetPeriods").addEventListener("click", async () => {
-      state.app = await api().reset_period_times();
-      renderAll();
-      showToast("Đã khôi phục giờ chuẩn Bách khoa ĐN!", "success");
+      try {
+        state.app = await api().reset_period_times();
+        renderAll();
+        showToast("Đã khôi phục giờ chuẩn Bách khoa ĐN!", "success");
+      } catch (err) {
+        showToast(`Lỗi khôi phục giờ chuẩn: ${(err && err.message) || err}`, "error");
+      }
     });
     $("#btnSavePeriods").addEventListener("click", async () => {
-      const slots = $$(".period-slot-item").map((el) => ({
-        period: Number(el.dataset.period),
-        start: el.querySelector(".slot-start").value,
-        end: el.querySelector(".slot-end").value,
-      }));
-      state.app = await api().update_settings({ period_times: slots });
-      renderTimetable();
-      showToast("Đã lưu khung giờ tiết học!", "success");
+      try {
+        const slots = $$(".period-slot-item").map((el) => ({
+          period: Number(el.dataset.period),
+          start: el.querySelector(".slot-start").value,
+          end: el.querySelector(".slot-end").value,
+        }));
+        state.app = await api().update_settings({ period_times: slots });
+        renderTimetable();
+        showToast("Đã lưu khung giờ tiết học!", "success");
+      } catch (err) {
+        showToast(`Lỗi lưu khung giờ: ${(err && err.message) || err}`, "error");
+      }
     });
   }
 

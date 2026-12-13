@@ -353,6 +353,128 @@ class TestOmniHub(unittest.TestCase):
         svc.clear_caches()
         self.assertIsNone(svc.get_token_entry(tok))
 
+    def test_09_bot_runner_lifecycle_and_stop(self) -> None:
+        import asyncio
+        sys.path.insert(0, str(ROOT))
+        from modules.bot.manager import BotManager
+
+        async def _run_scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                script = tmp_dir / "dummy_bot.py"
+                script.write_text(
+                    "import time\n"
+                    "print('BOT_READY', flush=True)\n"
+                    "while True:\n"
+                    "    time.sleep(0.2)\n",
+                    encoding="utf-8",
+                )
+                mgr = BotManager(config_path=tmp_dir / "bots_config.json")
+                added = mgr.add_bot(path=str(script), name="Dummy Bot")
+                bid = added["id"]
+                self.assertFalse(added["running"])
+
+                started = await mgr.start_bot(bid)
+                self.assertTrue(started["running"])
+                self.assertGreater(started["pid"], 0)
+                self.assertEqual(mgr.active_count(), 1)
+
+                # Wait briefly for stdout line to flush into log buffer
+                for _ in range(25):
+                    logs = mgr.get_logs(bid)
+                    if "BOT_READY" in logs["text"]:
+                        break
+                    await asyncio.sleep(0.1)
+                self.assertIn("BOT_READY", mgr.get_logs(bid)["text"])
+
+                stopped = await mgr.stop_bot(bid)
+                self.assertFalse(stopped["running"])
+                self.assertEqual(stopped["status"], "stopped")
+                self.assertEqual(mgr.active_count(), 0)
+
+                deleted = await mgr.delete_bot(bid)
+                self.assertTrue(deleted)
+                self.assertEqual(mgr.total_count(), 0)
+
+        asyncio.run(_run_scenario())
+
+    def test_10_pywebview_file_filters_valid(self) -> None:
+        import ast
+        from webview.util import parse_file_type
+
+        src = (ROOT / "ui_window.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        found_map = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "type_map" for t in node.targets
+            ):
+                type_map = ast.literal_eval(node.value)
+                found_map = True
+                for kind, patterns in type_map.items():
+                    for pat in patterns:
+                        desc, exts = parse_file_type(pat)
+                        self.assertTrue(desc, f"Empty filter description for {kind}: {pat}")
+                        self.assertTrue(exts, f"Empty filter exts for {kind}: {pat}")
+        self.assertTrue(found_map, "type_map not found in ui_window.py")
+
+    def test_11_bot_manager_hardening(self) -> None:
+        import asyncio
+        sys.path.insert(0, str(ROOT))
+        from core.win_job import is_pid_running, list_descendant_pids
+        from modules.bot.manager import BotManager
+
+        async def _run_scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                script = tmp_dir / "mem_bot.py"
+                script.write_text(
+                    "import os, time\n"
+                    "buf = bytearray(b'x') * (28 * 1024 * 1024)\n"
+                    "print(f'ALLOC_PID={os.getpid()} LEN={len(buf)}', flush=True)\n"
+                    "while True:\n"
+                    "    time.sleep(0.2)\n",
+                    encoding="utf-8",
+                )
+                mgr = BotManager(config_path=tmp_dir / "bots_config.json")
+                added = mgr.add_bot(path=str(script), name="Mem Bot")
+                bid = added["id"]
+
+                # 1. Duplicate (path, args) must raise ValueError
+                with self.assertRaises(ValueError):
+                    mgr.add_bot(path=str(script), name="Dup Bot")
+
+                # 2. Concurrent start_bot calls must start only ONE process
+                s1, s2 = await asyncio.gather(mgr.start_bot(bid), mgr.start_bot(bid))
+                self.assertEqual(s1["pid"], s2["pid"])
+                self.assertEqual(mgr.active_count(), 1)
+                stub_pid = s1["pid"]
+
+                for _ in range(30):
+                    if "ALLOC_PID=" in mgr.get_logs(bid)["text"]:
+                        break
+                    await asyncio.sleep(0.1)
+                self.assertIn("ALLOC_PID=", mgr.get_logs(bid)["text"])
+
+                # 3. Process-tree RAM must include child Python allocation (>= 20 MB)
+                bots_snapshot = mgr.list_bots()
+                self.assertEqual(len(bots_snapshot), 1)
+                self.assertGreaterEqual(bots_snapshot[0]["ram_mb"], 20.0)
+
+                descendants = list_descendant_pids(stub_pid) if os.name == "nt" else []
+                tracked_pids = [stub_pid, *descendants]
+
+                # 4. delete_bot on running bot kills entire process tree cleanly
+                deleted = await mgr.delete_bot(bid)
+                self.assertTrue(deleted)
+                self.assertEqual(mgr.total_count(), 0)
+                await asyncio.sleep(0.15)
+                if os.name == "nt":
+                    for pid in tracked_pids:
+                        self.assertFalse(is_pid_running(pid), f"Process PID {pid} survived delete_bot")
+
+        asyncio.run(_run_scenario())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

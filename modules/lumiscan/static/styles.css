@@ -217,6 +217,16 @@ code {
   display: flex;
 }
 
+#view-timetable.active.is-fit-view {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#view-timetable.active.is-fit-view > .topbar {
+  flex-shrink: 0;
+}
+
 .topbar {
   display: flex;
   align-items: flex-start;
@@ -515,6 +525,11 @@ code {
   display: grid;
   min-width: 720px;
   position: relative;
+}
+
+.timetable-grid.is-fit {
+  min-width: 0;
+  width: 100%;
 }
 
 .tt-corner, .tt-day-head {

@@ -12,6 +12,15 @@
     fbPreviews: [],
     fbPreviewReqId: 0,
     fbLightbox: { slides: [], index: 0 },
+    lastGpu: null,
+    sysConfigHydrated: false,
+    lastFbTasksSig: "",
+    lastCompJobsSig: "",
+    bots: [],
+    selectedBotLogId: "",
+    lastBotsSig: "",
+    busyBotIds: new Set(),
+    botSubmitting: false,
   };
 
   function syncIframeTheme(iframeEl, theme) {
@@ -85,8 +94,18 @@
   }
 
   function switchTab(tab) {
-    const valid = ["lumiscan", "telegram", "facebook", "extension", "system"];
+    const valid = ["lumiscan", "telegram", "facebook", "extension", "bot", "system"];
     if (!valid.includes(tab)) tab = "lumiscan";
+    const prevTab = state.activeTab;
+    if (prevTab === "telegram" && tab !== "telegram") {
+      try {
+        $("#frameTelegram")?.contentWindow?.postMessage({ type: "omnihub-tab-hidden" }, "*");
+      } catch (_e) {}
+    }
+    if (prevTab === "facebook" && tab !== "facebook") {
+      const fbVid = $("#fbLbVideo");
+      if (fbVid && !fbVid.paused) fbVid.pause();
+    }
     state.activeTab = tab;
 
     const shell = $("#hubShell");
@@ -109,8 +128,12 @@
 
     if (tab === "facebook") refreshFacebookTasks();
     if (tab === "extension") refreshCompanion();
+    if (tab === "bot") {
+      refreshBots(true);
+      refreshBotLogs();
+    }
     if (tab === "system") {
-      refreshTelemetry(true);
+      refreshTelemetry(true, true);
       refreshLogs();
     }
   }
@@ -136,14 +159,18 @@
     const tgOn = Boolean(t?.telegram?.connected);
     $("#sbTgDot").className = `dot ${tgOn ? "dot-ok" : ""}`;
     $("#sbTgText").textContent = tgOn ? "Đã nối" : "Ngắt";
+
+    const botRun = Number(t?.bots?.running ?? 0);
+    $("#sbBotDot").className = `dot ${botRun > 0 ? "dot-ok" : ""}`;
+    $("#sbBotText").textContent = botRun > 0 ? `${botRun} chạy` : "0";
   }
 
-  async function refreshTelemetry(includeGpu = false) {
+  async function refreshTelemetry(includeGpu = false, forceConfig = false) {
     try {
       const t = await reqJson(`/api/hub/status?gpu=${includeGpu ? "1" : "0"}`);
       updateStatusBar(t);
       if (state.activeTab === "system") {
-        renderSystemPanel(t);
+        renderSystemPanel(t, forceConfig);
       }
       return t;
     } catch (_e) {
@@ -151,8 +178,9 @@
     }
   }
 
-  function renderSystemPanel(t) {
-    const gpu = t.gpu || {};
+  function renderSystemPanel(t, forceConfig = false) {
+    if (t.gpu) state.lastGpu = t.gpu;
+    const gpu = t.gpu || state.lastGpu || {};
     const gpuVal = gpu.available ? `${gpu.free_mb} / ${gpu.total_mb} MB` : "N/A";
     const gpuSub = gpu.available ? gpu.name : "Chưa đo";
 
@@ -180,14 +208,23 @@
     `;
 
     const c = t.config || {};
-    $("#cfgMaxDl").value = c.max_downloads ?? 2;
-    $("#cfgMaxFf").value = c.max_ffmpeg ?? 1;
-    $("#cfgOcrTtl").value = c.ocr_ttl_sec ?? 180;
-    $("#cfgAiTtl").value = c.ai_ttl_sec ?? 180;
-    $("#cfgTgIdle").value = c.tg_idle_sec ?? 480;
-    $("#cfgCacheMb").value = c.thumb_cache_max_mb ?? 100;
-    $("#cfgVramGuard").value = c.ai_vram_guard_mb ?? 2600;
-    $("#cfgCpuThreads").value = c.ai_cpu_threads ?? 4;
+    if (forceConfig || !state.sysConfigHydrated) {
+      const cfgFields = [
+        ["#cfgMaxDl", c.max_downloads ?? 2],
+        ["#cfgMaxFf", c.max_ffmpeg ?? 1],
+        ["#cfgOcrTtl", c.ocr_ttl_sec ?? 180],
+        ["#cfgAiTtl", c.ai_ttl_sec ?? 180],
+        ["#cfgTgIdle", c.tg_idle_sec ?? 480],
+        ["#cfgCacheMb", c.thumb_cache_max_mb ?? 100],
+        ["#cfgVramGuard", c.ai_vram_guard_mb ?? 2200],
+        ["#cfgCpuThreads", c.ai_cpu_threads ?? 4],
+      ];
+      cfgFields.forEach(([sel, val]) => {
+        const el = $(sel);
+        if (el && document.activeElement !== el) el.value = val;
+      });
+      state.sysConfigHydrated = true;
+    }
 
     const ai = t.ai || {};
     const modelName = ai.model_path ? ai.model_path.split(/[\\/]/).pop() : "Chưa có";
@@ -531,6 +568,9 @@
     try {
       const res = await reqJson("/api/fb/tasks");
       const items = res.items || [];
+      const sig = JSON.stringify(items);
+      if (sig === state.lastFbTasksSig) return;
+      state.lastFbTasksSig = sig;
       const box = $("#fbTasksList");
       if (!items.length) {
         box.innerHTML = '<div class="empty-msg">Chưa có tác vụ tải Facebook nào.</div>';
@@ -601,6 +641,9 @@
 
       const jobsRes = await reqJson("/api/companion/jobs");
       const jobs = jobsRes.items || [];
+      const jobsSig = JSON.stringify(jobs);
+      if (jobsSig === state.lastCompJobsSig) return;
+      state.lastCompJobsSig = jobsSig;
       const box = $("#compJobsList");
       if (!jobs.length) {
         box.innerHTML = '<div class="empty-msg">Chưa có tác vụ nào từ extension.</div>';
@@ -633,9 +676,252 @@
     } catch (_e) {}
   }
 
+  // ================= BOT RUNNER MODULE =================
+  function formatUptime(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}p ${s % 60}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}p`;
+  }
+
+  function getExtBadge(filePath) {
+    const clean = String(filePath || "").trim();
+    const dot = clean.lastIndexOf(".");
+    if (dot < 0 || dot === clean.length - 1) return "APP";
+    return clean.slice(dot + 1).toUpperCase().slice(0, 5);
+  }
+
+  function syncBotLogSelector() {
+    const sel = $("#botLogSelect");
+    const bots = state.bots || [];
+    if (!bots.length) {
+      state.selectedBotLogId = "";
+      sel.innerHTML = '<option value="">(Chưa có bot)</option>';
+      $("#botConsoleTitle").textContent = "Console";
+      $("#botConsoleDot").className = "dot";
+      $("#botConsoleMeta").textContent = "Chưa có bot nào được thêm";
+      $("#botLogViewer").textContent = "(Chọn một bot để xem log trực tiếp)";
+      return;
+    }
+    if (!state.selectedBotLogId || !bots.some((b) => b.id === state.selectedBotLogId)) {
+      const runningOne = bots.find((b) => b.running);
+      state.selectedBotLogId = (runningOne || bots[0]).id;
+    }
+    sel.innerHTML = bots
+      .map((b) => `<option value="${esc(b.id)}" ${b.id === state.selectedBotLogId ? "selected" : ""}>${esc(b.name)}</option>`)
+      .join("");
+
+    const active = bots.find((b) => b.id === state.selectedBotLogId);
+    if (active) {
+      $("#botConsoleTitle").textContent = active.name;
+      $("#botConsoleDot").className = `dot ${active.running ? "dot-ok" : active.status === "error" ? "dot-err" : ""}`;
+      const infoParts = [active.path];
+      if (active.running) {
+        infoParts.push(`PID ${active.pid}`, `${active.ram_mb} MB`, formatUptime(active.uptime_sec));
+      } else if (active.last_error) {
+        infoParts.push(active.last_error);
+      }
+      $("#botConsoleMeta").textContent = infoParts.join("  •  ");
+    }
+    $("#botList").querySelectorAll(".bot-tile").forEach((tile) => {
+      tile.classList.toggle("selected", tile.dataset.id === state.selectedBotLogId);
+    });
+  }
+
+  async function refreshBotLogs() {
+    const targetId = state.selectedBotLogId;
+    if (!targetId) return;
+    try {
+      const res = await reqJson(`/api/bots/${encodeURIComponent(targetId)}/logs?lines=200`);
+      if (targetId !== state.selectedBotLogId) return;
+      const box = $("#botLogViewer");
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+      box.textContent = res.text || "(Chưa có output từ bot này)";
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    } catch (err) {
+      if (targetId !== state.selectedBotLogId) return;
+      $("#botLogViewer").textContent = `Không đọc được log: ${err.message}`;
+    }
+  }
+
+  function updateBotKpis(items) {
+    const runningItems = items.filter((b) => b.running);
+    const totalRam = runningItems.reduce((acc, b) => acc + (Number(b.ram_mb) || 0), 0);
+    $("#botKpiRunning").textContent = String(runningItems.length);
+    $("#botKpiDot").className = `dot ${runningItems.length > 0 ? "dot-ok" : ""}`;
+    $("#botKpiRam").textContent = `${Math.round(totalRam * 10) / 10} MB`;
+    $("#botKpiTotal").textContent = String(items.length);
+    $("#botFleetBadge").textContent = String(items.length);
+    $("#botStopAllBtn").disabled = runningItems.length === 0;
+  }
+
+  async function refreshBots(forceRender = false) {
+    try {
+      const res = await reqJson("/api/bots");
+      const items = res.items || [];
+      state.bots = items;
+      updateBotKpis(items);
+
+      const sig = JSON.stringify(items);
+      if (!forceRender && sig === state.lastBotsSig) {
+        syncBotLogSelector();
+        return;
+      }
+      state.lastBotsSig = sig;
+      syncBotLogSelector();
+
+      const box = $("#botList");
+      if (!items.length) {
+        box.innerHTML = '<div class="empty-msg">Chưa có bot nào được thêm.</div>';
+        return;
+      }
+
+      box.innerHTML = items
+        .map((b) => {
+          const busy = state.busyBotIds.has(b.id);
+          const disAttr = busy ? "disabled" : "";
+          const cls = b.running ? "ok" : b.status === "error" ? "err" : "";
+          const stateCls = b.running ? "is-running" : b.status === "error" ? "is-error" : "";
+          const selCls = b.id === state.selectedBotLogId ? "selected" : "";
+          const statusLabel = b.running ? "Chạy ngầm" : b.status === "error" ? "Lỗi" : "Đã tắt";
+          const dotCls = b.running ? "dot-ok" : b.status === "error" ? "dot-err" : "";
+          const metrics = b.running
+            ? `PID ${b.pid} · ${b.ram_mb} MB · ${formatUptime(b.uptime_sec)}`
+            : b.last_error
+            ? b.last_error
+            : b.auto_start
+            ? "Tự chạy khi mở OmniHub"
+            : "Đang nghỉ";
+          return `
+            <div class="bot-tile ${stateCls} ${selCls}" data-id="${esc(b.id)}">
+              <div class="bot-tile-top">
+                <div class="bot-tile-title">
+                  <span class="dot ${dotCls}"></span>
+                  <span class="bot-tile-name">${esc(b.name)}</span>
+                  <span class="bot-ext-pill">${esc(getExtBadge(b.path))}</span>
+                </div>
+                <span class="badge ${cls}">${esc(statusLabel)}</span>
+              </div>
+              <div class="bot-tile-path" title="${esc(b.path)}">${esc(b.path)}${b.args ? ` ${esc(b.args)}` : ""}</div>
+              <div class="bot-tile-bottom">
+                <span class="bot-tile-metrics ${b.last_error && !b.running ? "err" : ""}">${esc(metrics)}</span>
+                <div class="bot-tile-actions">
+                  ${
+                    b.running
+                      ? `<button class="btn btn-danger btn-xs bot-stop" data-id="${esc(b.id)}" ${disAttr}>Tắt</button>
+                         <button class="btn btn-secondary btn-xs bot-restart" data-id="${esc(b.id)}" title="Khởi động lại" ${disAttr}>&#8635;</button>`
+                      : `<button class="btn btn-primary btn-xs bot-start" data-id="${esc(b.id)}" ${disAttr}>Bật</button>`
+                  }
+                  <button class="btn btn-ghost btn-xs bot-folder" data-id="${esc(b.id)}">Thư mục</button>
+                  <button class="btn btn-ghost btn-xs bot-del" data-id="${esc(b.id)}" title="Xóa bot" ${disAttr}>&times;</button>
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      const runBotAction = async (botId, tileEl, fn) => {
+        if (!botId || state.busyBotIds.has(botId)) return;
+        state.busyBotIds.add(botId);
+        if (tileEl) {
+          tileEl.querySelectorAll(".bot-start, .bot-stop, .bot-restart, .bot-del").forEach((btn) => {
+            btn.disabled = true;
+          });
+        }
+        try {
+          await fn();
+        } finally {
+          state.busyBotIds.delete(botId);
+          await refreshBots(true);
+          await refreshBotLogs();
+          refreshTelemetry(false);
+        }
+      };
+
+      box.querySelectorAll(".bot-tile").forEach((tile) =>
+        tile.addEventListener("click", async () => {
+          state.selectedBotLogId = tile.dataset.id;
+          syncBotLogSelector();
+          await refreshBotLogs();
+        })
+      );
+
+      box.querySelectorAll(".bot-start").forEach((el) =>
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const botId = el.dataset.id;
+          runBotAction(botId, el.closest(".bot-tile"), async () => {
+            try {
+              await reqJson(`/api/bots/${encodeURIComponent(botId)}/start`, { method: "POST" });
+              state.selectedBotLogId = botId;
+              toast("Đã kích hoạt bot chạy ngầm.", "ok");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          });
+        })
+      );
+      box.querySelectorAll(".bot-stop").forEach((el) =>
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const botId = el.dataset.id;
+          runBotAction(botId, el.closest(".bot-tile"), async () => {
+            try {
+              await reqJson(`/api/bots/${encodeURIComponent(botId)}/stop`, { method: "POST" });
+              toast("Đã tắt bot.", "info");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          });
+        })
+      );
+      box.querySelectorAll(".bot-restart").forEach((el) =>
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const botId = el.dataset.id;
+          runBotAction(botId, el.closest(".bot-tile"), async () => {
+            try {
+              await reqJson(`/api/bots/${encodeURIComponent(botId)}/restart`, { method: "POST" });
+              state.selectedBotLogId = botId;
+              toast("Đã khởi động lại bot.", "ok");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          });
+        })
+      );
+      box.querySelectorAll(".bot-folder").forEach((el) =>
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          reqJson(`/api/bots/${encodeURIComponent(el.dataset.id)}/open-folder`, { method: "POST" });
+        })
+      );
+      box.querySelectorAll(".bot-del").forEach((el) =>
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const botId = el.dataset.id;
+          runBotAction(botId, el.closest(".bot-tile"), async () => {
+            try {
+              await reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" });
+              if (state.selectedBotLogId === botId) state.selectedBotLogId = "";
+              toast("Đã xóa bot.", "info");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          });
+        })
+      );
+    } catch (_e) {}
+  }
+
   // ================= EVENT BINDINGS =================
   function revealNativePickers() {
     const nat = nativeApi();
+    const botGrid = $("#botLaunchGrid");
+    if (botGrid) botGrid.classList.toggle("no-picker", !(nat && nat.pick_files));
     if (!nat) return;
     if (nat.pick_folder) {
       $("#fbPickDirBtn").classList.remove("hidden");
@@ -643,6 +929,7 @@
     }
     if (nat.pick_files) {
       $("#fbPickCookiesBtn").classList.remove("hidden");
+      $("#botPickFileBtn").classList.remove("hidden");
     }
   }
 
@@ -660,6 +947,7 @@
     };
     $("#sbReleaseBtn").addEventListener("click", handleReleaseRam);
     $("#sysReleaseRamBtn").addEventListener("click", handleReleaseRam);
+    $("#sbBotPill").addEventListener("click", () => switchTab("bot"));
 
     // Facebook actions
     let fbPasteTimer = null;
@@ -842,8 +1130,122 @@
       }
     });
 
+    // Bot runner actions
+    const submitBotForm = async (startNow) => {
+      if (state.botSubmitting) return;
+      const path = ($("#botPathInput").value || "").trim();
+      const name = ($("#botNameInput").value || "").trim();
+      const args = ($("#botArgsInput").value || "").trim();
+      const autoStart = Boolean($("#botAutoStartChk").checked);
+      if (!path) {
+        toast("Vui lòng nhập hoặc chọn đường dẫn tệp bot.", "err");
+        return;
+      }
+      state.botSubmitting = true;
+      $("#botAddBtn").disabled = true;
+      $("#botAddStartBtn").disabled = true;
+      try {
+        const res = await reqJson("/api/bots", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path,
+            name,
+            args,
+            auto_start: autoStart,
+            start_now: startNow,
+          }),
+        });
+        $("#botPathInput").value = "";
+        $("#botNameInput").value = "";
+        $("#botArgsInput").value = "";
+        $("#botAutoStartChk").checked = false;
+        if (res?.item?.id) state.selectedBotLogId = res.item.id;
+        await refreshBots(true);
+        await refreshBotLogs();
+        refreshTelemetry(false);
+        toast(startNow ? "Đã thêm và kích hoạt bot chạy ngầm!" : "Đã lưu bot vào danh sách.", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        state.botSubmitting = false;
+        $("#botAddBtn").disabled = false;
+        $("#botAddStartBtn").disabled = false;
+      }
+    };
+
+    $("#botPickFileBtn").addEventListener("click", async () => {
+      const nat = nativeApi();
+      if (!(nat && nat.pick_files)) {
+        toast("Hãy mở OmniHub Desktop để dùng hộp thoại chọn tệp, hoặc dán đường dẫn trực tiếp.", "info");
+        return;
+      }
+      try {
+        const paths = await nat.pick_files("bot", false);
+        if (paths && paths[0]) {
+          $("#botPathInput").value = paths[0];
+          if (!$("#botNameInput").value.trim()) {
+            const fname = paths[0].split(/[\\/]/).pop() || "";
+            $("#botNameInput").value = fname.replace(/\.[^.]+$/, "");
+          }
+        }
+      } catch (err) {
+        toast(`Không mở được hộp thoại chọn tệp: ${err.message || err}`, "err");
+      }
+    });
+    $("#botAddBtn").addEventListener("click", () => submitBotForm(false));
+    $("#botAddStartBtn").addEventListener("click", () => submitBotForm(true));
+    $("#botRefreshBtn").addEventListener("click", () => {
+      refreshBots(true);
+      refreshBotLogs();
+    });
+    $("#botStopAllBtn").addEventListener("click", async () => {
+      const btn = $("#botStopAllBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const res = await reqJson("/api/bots/stop-all", { method: "POST" });
+        await refreshBots(true);
+        await refreshBotLogs();
+        refreshTelemetry(false);
+        toast(`Đã tắt ${res.stopped || 0} bot đang chạy.`, "info");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        updateBotKpis(state.bots || []);
+      }
+    });
+    $("#botLogSelect").addEventListener("change", (e) => {
+      state.selectedBotLogId = e.target.value;
+      refreshBotLogs();
+    });
+    $("#botRefreshLogBtn").addEventListener("click", refreshBotLogs);
+    $("#botClearLogBtn").addEventListener("click", async () => {
+      if (!state.selectedBotLogId) return;
+      await reqJson(`/api/bots/${encodeURIComponent(state.selectedBotLogId)}/logs/clear`, { method: "POST" });
+      refreshBotLogs();
+    });
+
     // System & AI actions
-    $("#sysRefreshBtn").addEventListener("click", () => refreshTelemetry(true));
+    const sysPanel = $("#panel-system");
+    if (sysPanel) {
+      sysPanel.addEventListener("click", (e) => {
+        const btn = e.target.closest(".num-step");
+        if (!btn) return;
+        const wrap = btn.closest(".num-control");
+        const inp = wrap ? wrap.querySelector("input.num-input") : null;
+        if (!inp) return;
+        const step = Number(inp.step) || 1;
+        const min = inp.min !== "" ? Number(inp.min) : -Infinity;
+        const max = inp.max !== "" ? Number(inp.max) : Infinity;
+        const cur = Number(inp.value) || 0;
+        const dir = Number(btn.dataset.stepDir) || 0;
+        const next = Math.min(max, Math.max(min, cur + dir * step));
+        inp.value = String(next);
+        inp.focus({ preventScroll: true });
+      });
+    }
+    $("#sysRefreshBtn").addEventListener("click", () => refreshTelemetry(true, true));
     $("#sysRefreshLogsBtn").addEventListener("click", refreshLogs);
     $("#sysSaveConfigBtn").addEventListener("click", async () => {
       try {
@@ -862,7 +1264,7 @@
           }),
         });
         toast("Đã lưu cấu hình quản trị tài nguyên.", "ok");
-        refreshTelemetry(false);
+        refreshTelemetry(false, true);
       } catch (err) {
         toast(err.message, "err");
       }
@@ -920,6 +1322,10 @@
       refreshTelemetry(false);
       if (state.activeTab === "facebook") refreshFacebookTasks();
       if (state.activeTab === "extension") refreshCompanion();
+      if (state.activeTab === "bot") {
+        refreshBots(false);
+        refreshBotLogs();
+      }
       try {
         const pt = await reqJson("/api/hub/ui/pending-tab");
         if (pt && pt.tab) switchTab(pt.tab);

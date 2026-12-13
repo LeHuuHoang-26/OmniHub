@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Telegram Media Downloader</title>
+  <link rel="stylesheet" href="/modules/telegram/static/styles.css?v=9" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+            <path d="M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">Telegram Media Downloader</h1>
+        </div>
+        <span id="cryptgBadge" class="badge badge-muted">Đang kiểm tra...</span>
+        <span id="ffmpegBadge" class="badge badge-muted hidden"></span>
+      </div>
+
+      <div class="topbar-right">
+        <div id="userPill" class="user-pill hidden">
+          <span class="dot-online"></span>
+          <span id="userName">Đã đăng nhập</span>
+        </div>
+        <button id="openFolderTopBtn" class="btn btn-ghost">
+          📁 Thư mục lưu
+        </button>
+        <button id="settingsBtn" class="btn btn-secondary">
+          ⚙️ Cài đặt
+        </button>
+        <button id="logoutBtn" class="btn btn-danger-ghost hidden">
+          Đăng xuất
+        </button>
+      </div>
+    </header>
+
+    <!-- Auth Wizard View -->
+    <main id="authView" class="auth-container hidden">
+      <section class="auth-card">
+        <div class="auth-header">
+          <h2>Đăng nhập Telegram để bắt đầu</h2>
+        </div>
+
+        <div class="stepper">
+          <div class="step-item" data-step="1"><span>1</span> API Key</div>
+          <div class="step-line"></div>
+          <div class="step-item" data-step="2"><span>2</span> Số điện thoại</div>
+          <div class="step-line"></div>
+          <div class="step-item" data-step="3"><span>3</span> Xác nhận</div>
+        </div>
+
+        <!-- Step 1: API ID & Hash -->
+        <form id="apiForm" class="auth-step">
+          <div class="form-group">
+            <label for="apiIdInput">API ID</label>
+            <input id="apiIdInput" type="number" placeholder="Ví dụ: 12345678" required />
+          </div>
+          <div class="form-group">
+            <label for="apiHashInput">API Hash</label>
+            <input id="apiHashInput" type="text" placeholder="Chuỗi 32 ký tự hex" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Lưu & Tiếp tục</button>
+        </form>
+
+        <!-- Step 2: Phone Number -->
+        <form id="phoneForm" class="auth-step hidden">
+          <div class="info-banner">
+            Đã cấu hình API ID: <strong id="configuredApiId"></strong>.
+            <button type="button" id="changeApiBtn" class="link-btn">Đổi API</button>
+          </div>
+          <div class="form-group">
+            <label for="phoneInput">Số điện thoại Telegram (kèm mã quốc gia)</label>
+            <input id="phoneInput" type="tel" placeholder="Ví dụ: +84912345678" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Gửi mã xác nhận</button>
+        </form>
+
+        <!-- Step 3: OTP Code / 2FA -->
+        <form id="codeForm" class="auth-step hidden">
+          <div class="info-banner">
+            Đã gửi mã tới <strong id="pendingPhoneLabel"></strong>.
+            <button type="button" id="backToPhoneBtn" class="link-btn">Đổi số</button>
+          </div>
+          <div class="form-group">
+            <label for="otpInput">Mã xác nhận (OTP)</label>
+            <input id="otpInput" type="text" inputmode="numeric" placeholder="Nhập mã 5 số từ tin nhắn Telegram" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Xác nhận đăng nhập</button>
+        </form>
+
+        <form id="passwordForm" class="auth-step hidden">
+          <div class="info-banner">Tài khoản bật xác thực 2 bước (2FA). Vui lòng nhập Cloud Password.</div>
+          <div class="form-group">
+            <label for="twoFaInput">Mật khẩu 2FA</label>
+            <input id="twoFaInput" type="password" placeholder="Nhập mật khẩu 2FA Telegram" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Mở khóa & Đăng nhập</button>
+        </form>
+
+        <div id="authError" class="alert-error hidden"></div>
+      </section>
+    </main>
+
+    <!-- Main Workspace View -->
+    <main id="workspaceView" class="workspace hidden">
+      <nav class="tabs-bar" aria-label="Chức năng chính">
+        <button class="tab-btn active" data-tab="browse">
+          📺 Duyệt Kênh / Nhóm
+        </button>
+        <button class="tab-btn" data-tab="links">
+          🔗 Dán Link Telegram Desktop
+        </button>
+        <button class="tab-btn" data-tab="queue">
+          ⬇️ Hàng Đợi Tải <span id="queueCountBadge" class="pill-count">0</span>
+        </button>
+      </nav>
+
+      <!-- Tab 1: Browse Chats & Videos -->
+      <section id="tab-browse" class="tab-panel active">
+        <div class="browse-layout">
+          <aside class="chat-sidebar">
+            <div class="sidebar-controls">
+              <input id="chatSearchInput" type="search" placeholder="Tìm kênh, nhóm, tên..." />
+              <div class="filter-chips" id="chatFilterChips">
+                <button class="chip active" data-filter="all">Tất cả</button>
+                <button class="chip" data-filter="channel">Kênh</button>
+                <button class="chip" data-filter="group">Nhóm</button>
+                <button class="chip" data-filter="restricted">Khóa lưu 🔒</button>
+              </div>
+            </div>
+            <div id="chatList" class="chat-list">
+              <div class="empty-state">Đang tải danh sách chat...</div>
+            </div>
+          </aside>
+
+          <section class="video-browser">
+            <div class="browser-toolbar">
+              <div class="browser-title-wrap">
+                <h2 id="selectedChatTitle">Chọn một kênh hoặc nhóm bên trái</h2>
+                <span id="selectedChatBadge" class="badge badge-warn hidden">🔒 Khóa lưu</span>
+              </div>
+              <div class="browser-actions">
+                <div class="filter-chips media-type-chips" id="mediaTypeChips">
+                  <button class="chip active" data-media="all">Tất cả</button>
+                  <button class="chip" data-media="video">🎬 Video</button>
+                  <button class="chip" data-media="photo">🖼️ Ảnh</button>
+                </div>
+                <input id="videoSearchInput" type="search" placeholder="Tìm theo mô tả..." disabled />
+                <label class="checkbox-inline">
+                  <input id="includeDocsCheckbox" type="checkbox" disabled />
+                  Gồm ảnh/video dạng file
+                </label>
+                <button id="selectAllBrowseBtn" class="btn btn-secondary btn-sm" disabled>Chọn tất cả</button>
+                <button id="downloadSelectedBrowseBtn" class="btn btn-primary btn-sm" disabled>
+                  Tải đã chọn (0)
+                </button>
+              </div>
+            </div>
+
+            <div id="videoGrid" class="video-grid">
+              <div class="empty-state-lg">
+                <p>Chọn kênh hoặc nhóm bên trái để xem nội dung.</p>
+              </div>
+            </div>
+
+            <div class="load-more-bar">
+              <button id="loadMoreVideosBtn" class="btn btn-secondary hidden">Tải thêm nội dung cũ hơn</button>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Tab 2: Paste Links -->
+      <section id="tab-links" class="tab-panel">
+        <div class="links-panel">
+          <div class="links-card">
+            <h2>Dán link tin nhắn từ Telegram Desktop</h2>
+            <textarea
+              id="linksTextarea"
+              rows="6"
+              placeholder="https://t.me/..."
+            ></textarea>
+
+            <div class="links-controls">
+              <label class="checkbox-inline">
+                <input id="linksIncludeAlbum" type="checkbox" checked />
+                Tự động lấy cả album nếu tin nhắn chứa nhiều ảnh / video
+              </label>
+              <div class="links-buttons">
+                <button id="resolveLinksBtn" class="btn btn-secondary">🔍 Kiểm tra link</button>
+                <button id="resolveAndDownloadBtn" class="btn btn-primary">⚡ Quét & Tải tất cả ngay</button>
+              </div>
+            </div>
+            <div id="linksFeedback" class="links-feedback hidden"></div>
+          </div>
+
+          <div id="resolvedResultsBar" class="resolved-bar hidden">
+            <span id="resolvedSummary"></span>
+            <div class="resolved-actions">
+              <button id="selectAllLinksBtn" class="btn btn-secondary btn-sm">Chọn tất cả</button>
+              <button id="downloadSelectedLinksBtn" class="btn btn-primary btn-sm">Tải đã chọn (0)</button>
+            </div>
+          </div>
+
+          <div id="resolvedGrid" class="video-grid"></div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Download Queue -->
+      <section id="tab-queue" class="tab-panel">
+        <div class="queue-toolbar">
+          <div class="queue-stats">
+            <span class="stat-pill">Đang tải: <strong id="statActive">0</strong></span>
+            <span class="stat-pill">Tốc độ tổng: <strong id="statSpeed">0 MB/s</strong></span>
+            <span class="stat-pill">Hoàn tất: <strong id="statDone">0</strong></span>
+          </div>
+          <div class="queue-actions">
+            <button id="fixExistingBtn" class="btn btn-secondary btn-sm">🔧 Sửa codec video cũ</button>
+            <button id="openQueueFolderBtn" class="btn btn-secondary btn-sm">📁 Mở thư mục tải về</button>
+            <button id="clearFinishedBtn" class="btn btn-ghost btn-sm">🧹 Dọn mục đã xong</button>
+          </div>
+        </div>
+
+        <div id="queueList" class="queue-list">
+          <div class="empty-state-lg">Chưa có video nào trong hàng đợi tải.</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="settingsTitle">Cài đặt tải video</h2>
+          <button id="closeSettingsBtn" class="icon-btn" aria-label="Đóng">✕</button>
+        </div>
+        <form id="settingsForm" class="modal-body">
+          <div class="form-group">
+            <label for="downloadDirInput">Thư mục lưu video trên máy</label>
+            <div class="input-with-btn">
+              <input id="downloadDirInput" type="text" required />
+              <button type="button" id="pickFolderBtn" class="btn btn-secondary btn-sm hidden">📂 Chọn...</button>
+            </div>
+            <div id="presetDirs" class="preset-chips"></div>
+          </div>
+
+          <div class="form-group">
+            <label for="maxConcurrentInput">Số video tải song song (1 - 5)</label>
+            <select id="maxConcurrentInput">
+              <option value="1">1 luồng</option>
+              <option value="2">2 luồng</option>
+              <option value="3">3 luồng</option>
+              <option value="4">4 luồng</option>
+              <option value="5">5 luồng</option>
+            </select>
+          </div>
+
+          <label class="checkbox-block">
+            <input id="organizeByChatInput" type="checkbox" />
+            <span>Tự động tạo thư mục con theo tên kênh / nhóm</span>
+          </label>
+
+          <label class="checkbox-block">
+            <input id="defaultIncludeAlbumInput" type="checkbox" />
+            <span>Mặc định lấy toàn bộ album khi dán link chứa nhiều video</span>
+          </label>
+
+          <label class="checkbox-block">
+            <input id="ensureH264Input" type="checkbox" />
+            <span>Tự động chuyển video về MP4 (H.264 + AAC)</span>
+          </label>
+
+          <div id="settingsFeedback" class="alert-error hidden"></div>
+
+          <div class="modal-footer">
+            <button type="button" id="cancelSettingsBtn" class="btn btn-ghost">Hủy</button>
+            <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Lightbox Preview Modal -->
+    <div id="previewModal" class="preview-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+      <div class="preview-shell">
+        <div class="preview-topbar">
+          <div class="preview-title-group">
+            <span id="previewCounter" class="badge badge-muted">1 / 1</span>
+            <span id="previewTypeBadge" class="badge badge-ok">🖼️ Ảnh</span>
+            <h3 id="previewTitle" class="preview-title">Xem trước</h3>
+          </div>
+          <button id="closePreviewBtn" class="icon-btn" aria-label="Đóng xem trước">✕</button>
+        </div>
+
+        <div class="preview-stage">
+          <button id="previewPrevBtn" class="preview-nav-btn preview-prev" aria-label="Mục trước">‹</button>
+          <div class="preview-media-wrap">
+            <div id="previewLoader" class="preview-loader hidden">Đang tải bản xem trước...</div>
+            <img id="previewImage" class="preview-image hidden" alt="Xem trước ảnh" title="Bấm để phóng to / thu nhỏ" />
+            <video id="previewVideo" class="preview-video hidden" controls playsinline preload="metadata"></video>
+            <div id="previewError" class="alert-error hidden"></div>
+          </div>
+          <button id="previewNextBtn" class="preview-nav-btn preview-next" aria-label="Mục tiếp theo">›</button>
+        </div>
+
+        <div class="preview-footer">
+          <div class="preview-info">
+            <div id="previewCaption" class="preview-caption"></div>
+            <div id="previewMeta" class="preview-meta"></div>
+          </div>
+          <div class="preview-actions">
+            <button id="previewSelectBtn" class="btn btn-secondary btn-sm">☐ Chọn</button>
+            <button id="previewDownloadBtn" class="btn btn-primary btn-sm">⬇️ Tải về</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script src="/modules/telegram/static/app.js?v=7"></script>
+</body>
+</html>

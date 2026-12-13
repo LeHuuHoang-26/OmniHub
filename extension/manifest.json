@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "OmniMedia Saver",
+  "version": "1.0.0",
+  "description": "Tải và chuyển đổi bất kỳ Ảnh, GIF, Video hoặc Âm thanh (Hybrid: Fast-Path + OffscreenCanvas + Companion yt-dlp/ffmpeg).",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "downloads",
+    "contextMenus",
+    "storage",
+    "offscreen",
+    "webRequest",
+    "tabs",
+    "cookies"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "OmniMedia Saver",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

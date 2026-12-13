@@ -1,0 +1,33 @@
+# User data, sessions, credentials, caches & logs (NEVER commit)
+data/
+*.session
+*.session-journal
+cookies.txt
+*.cookies.txt
+*.log
+*.tmp
+
+# Heavy portable binaries & AI/OCR models
+bin/
+models/
+*.gguf
+*.onnx
+*.exe
+*.dll
+
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -32,6 +32,10 @@ class BotUpdatePayload(BaseModel):
     auto_start: bool | None = None
 
 
+class BotChatPayload(BaseModel):
+    message: str
+
+
 @router.get("")
 async def list_bots() -> dict[str, Any]:
     return {"items": bot_manager.list_bots(), "running_count": bot_manager.active_count()}
@@ -130,6 +134,16 @@ async def clear_bot_logs(bot_id: str) -> dict[str, Any]:
     if not bot_manager.clear_logs(bot_id):
         raise HTTPException(status_code=404, detail="Không tìm thấy bot.")
     return {"ok": True}
+
+
+@router.post("/{bot_id}/chat")
+async def chat_with_bot(bot_id: str, payload: BotChatPayload) -> dict[str, Any]:
+    try:
+        return await bot_manager.send_chat(bot_id, payload.message)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/{bot_id}/open-folder")

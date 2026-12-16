@@ -98,6 +98,13 @@ def extract_facebook_url(text: str) -> Optional[str]:
     return None
 
 
+def is_facebook_url(url: str) -> bool:
+    """Return True when the given string is a recognized Facebook/fbcdn URL."""
+    if not url or not isinstance(url, str):
+        return False
+    return extract_facebook_url(url.strip()) is not None
+
+
 def classify_facebook_url(url: str) -> str:
     """Classify a Facebook URL into direct_image, photo, video, or post."""
     parsed = urlparse(url)

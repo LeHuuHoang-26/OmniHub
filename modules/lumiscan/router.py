@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from core.ocr_manager import OCRWorkerManager
+from core.paths import BUNDLE_ROOT
 from core.resource_manager import resource_manager
 from .service import LumiScanService
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = BUNDLE_ROOT / "modules" / "lumiscan" / "static"
 
 ocr_manager = OCRWorkerManager(ocr_semaphore=resource_manager.ocr_sem)
 lumiscan_service = LumiScanService(ocr_manager)
@@ -55,18 +55,31 @@ class UpsertCoursePayload(BaseModel):
 class ProfileCreatePayload(BaseModel):
     name: str
     week1_monday: str = ""
+    anchor_week: int | None = None
+    anchor_date: str = ""
+    period_times: list[dict[str, Any]] | None = None
 
 
 class ProfileUpdatePayload(BaseModel):
     name: str
     week1_monday: str = ""
+    anchor_week: int | None = None
+    anchor_date: str = ""
+    period_times: list[dict[str, Any]] | None = None
 
 
 @router.get("/modules/lumiscan/", include_in_schema=False)
-async def serve_lumiscan_index() -> FileResponse:
-    return FileResponse(
-        str(STATIC_DIR / "index.html"),
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+async def serve_lumiscan_index() -> HTMLResponse:
+    try:
+        saved_theme = lumiscan_service._storage.load_settings().get("theme")
+    except Exception:
+        saved_theme = "light"
+    theme = "dark" if saved_theme == "dark" else "light"
+    html_text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    html_text = html_text.replace('data-theme="light"', f'data-theme="{theme}"', 1)
+    return HTMLResponse(
+        html_text,
+        headers={"Cache-Control": "no-cache, must-revalidate"},
     )
 
 
@@ -162,12 +175,25 @@ async def lumiscan_delete_course(profile_id: str, course_id: str) -> dict[str, A
 
 @router.post("/api/lumiscan/profiles")
 async def lumiscan_create_profile(payload: ProfileCreatePayload) -> dict[str, Any]:
-    return lumiscan_service.create_profile(payload.name, payload.week1_monday)
+    return lumiscan_service.create_profile(
+        payload.name,
+        payload.week1_monday,
+        anchor_week=payload.anchor_week,
+        anchor_date=payload.anchor_date,
+        period_times=payload.period_times,
+    )
 
 
 @router.put("/api/lumiscan/profiles/{profile_id}")
 async def lumiscan_update_profile(profile_id: str, payload: ProfileUpdatePayload) -> dict[str, Any]:
-    return lumiscan_service.update_profile_meta(profile_id, payload.name, payload.week1_monday)
+    return lumiscan_service.update_profile_meta(
+        profile_id,
+        payload.name,
+        payload.week1_monday,
+        anchor_week=payload.anchor_week,
+        anchor_date=payload.anchor_date,
+        period_times=payload.period_times,
+    )
 
 
 @router.delete("/api/lumiscan/profiles/{profile_id}")
@@ -191,6 +217,17 @@ async def lumiscan_update_settings(payload: dict[str, Any]) -> dict[str, Any]:
 @router.post("/api/lumiscan/settings/reset-periods")
 async def lumiscan_reset_periods() -> dict[str, Any]:
     return lumiscan_service.reset_period_times()
+
+
+@router.post("/api/lumiscan/notify/test")
+async def lumiscan_test_notify() -> dict[str, Any]:
+    from modules.lumiscan.core.notifier import lumiscan_notifier
+
+    storage = lumiscan_service._storage
+    settings = storage.load_settings()
+    profiles = storage.load_profiles()
+    profile = storage.get_profile(profiles, str(settings.get("active_profile_id") or ""))
+    return lumiscan_notifier.send_test_notification(profile, settings)
 
 
 @router.get("/api/lumiscan/export/{profile_id}/{fmt}")

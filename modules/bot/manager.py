@@ -16,12 +16,12 @@ import time
 from typing import Any
 import uuid
 
-from core.paths import DATA_DIR, find_deno, get_python_exe
+from core.paths import DATA_DIR, IS_FROZEN, find_deno, get_python_exe
 from core.win_job import (
     SUBPROCESS_FLAGS,
     UI_SUBPROCESS_FLAGS,
     WindowsJobObject,
-    assign_pid_to_job,
+    create_child_job_for_pid,
     get_process_tree_ram_mb,
     is_pid_running,
     kill_pid_win,
@@ -55,6 +55,46 @@ class _BotRuntime:
     reader_task: asyncio.Task[None] | None = None
     stopping: bool = False
     job: WindowsJobObject | None = None
+    ui_manifest: dict[str, Any] | None = None
+
+
+def _is_localhost_url(url: str) -> bool:
+    clean = (url or "").strip()
+    return clean.startswith("http://127.0.0.1:") or clean.startswith("http://localhost:")
+
+
+def _parse_bot_ui_manifest(line: str) -> dict[str, Any] | None:
+    """Parse '[OMNIHUB_BOT_UI] {...}' stdout announcements safely (localhost URLs only)."""
+    clean = (line or "").strip()
+    prefix = "[OMNIHUB_BOT_UI]"
+    if not clean.startswith(prefix):
+        return None
+    raw_json = clean[len(prefix) :].strip()
+    if not raw_json:
+        return None
+    try:
+        obj = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    manifest: dict[str, Any] = {}
+    for key in ("view_url", "mini_url", "chat_url", "chat_api", "state_api"):
+        val = str(obj.get(key) or "").strip()
+        if val:
+            if not _is_localhost_url(val):
+                return None
+            manifest[key] = val
+    if not manifest.get("view_url"):
+        return None
+    if obj.get("name"):
+        manifest["name"] = str(obj["name"]).strip()[:60]
+    if obj.get("hotkey"):
+        manifest["hotkey"] = str(obj["hotkey"]).strip()[:32]
+    if obj.get("supports_queue"):
+        manifest["supports_queue"] = True
+    return manifest
 
 
 def _parse_args(raw_args: str) -> list[str]:
@@ -80,6 +120,10 @@ def _find_bot_python(target: Path) -> str:
             candidate = base / venv_name / "Scripts" / "python.exe"
             if candidate.is_file():
                 return str(candidate)
+    if IS_FROZEN:
+        sys_py = shutil.which("python") or shutil.which("python3")
+        if sys_py:
+            return sys_py
     return get_python_exe(windowless=False)
 
 
@@ -229,7 +273,52 @@ class BotManager:
             "exit_code": rt.exit_code,
             "last_error": rt.last_error,
             "log_count": len(rt.logs),
+            "ui": dict(rt.ui_manifest) if (running and rt.ui_manifest) else None,
         }
+
+    def get_active_ui_bot(self, bot_id: str | None = None) -> dict[str, Any] | None:
+        self._ensure_loaded()
+        if bot_id and bot_id in self._entries:
+            rt = self._runtimes.get(bot_id)
+            if self._is_proc_alive(rt) and rt and rt.ui_manifest:
+                return {"id": bot_id, "name": self._entries[bot_id].name, "ui": dict(rt.ui_manifest)}
+        for bid in self._order:
+            rt = self._runtimes.get(bid)
+            if self._is_proc_alive(rt) and rt and rt.ui_manifest:
+                return {"id": bid, "name": self._entries[bid].name, "ui": dict(rt.ui_manifest)}
+        return None
+
+    async def send_chat(self, bot_id: str, message: str) -> dict[str, Any]:
+        self._ensure_loaded()
+        if bot_id not in self._entries:
+            raise KeyError("Không tìm thấy bot.")
+        rt = self._runtimes.get(bot_id)
+        if not self._is_proc_alive(rt) or not rt:
+            raise RuntimeError("Bot hiện không chạy.")
+        manifest = rt.ui_manifest or {}
+        chat_api = manifest.get("chat_api")
+        if not chat_api:
+            raise RuntimeError("Bot này không hỗ trợ thanh chat.")
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            raise ValueError("Vui lòng nhập nội dung lệnh.")
+
+        import httpx
+
+        self._append_log(rt, f"[Chat] Bạn: {clean_msg}")
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(chat_api, json={"message": clean_msg})
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            self._append_log(rt, f"[Chat] Lỗi: {exc}")
+            raise RuntimeError(f"Không gửi được lệnh tới bot: {exc}") from exc
+
+        reply = str(data.get("reply") or "").strip()
+        if reply:
+            self._append_log(rt, f"[Chat] Bot: {reply}")
+        return data
 
     def list_bots(self) -> list[dict[str, Any]]:
         self._ensure_loaded()
@@ -377,13 +466,7 @@ class BotManager:
             stderr=asyncio.subprocess.STDOUT,
             **kwargs,
         )
-        job = WindowsJobObject()
-        if job.active and job.assign_pid(proc.pid):
-            rt.job = job
-        else:
-            job.close()
-            rt.job = None
-        assign_pid_to_job(proc.pid)
+        rt.job = create_child_job_for_pid(proc.pid)
 
         rt.proc = proc
         rt.pid = proc.pid
@@ -411,7 +494,12 @@ class BotManager:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
-                    self._append_log(rt, line)
+                    manifest = _parse_bot_ui_manifest(line)
+                    if manifest:
+                        rt.ui_manifest = manifest
+                        self._append_log(rt, f"--- Đã kết nối giao diện Bot View ({manifest['view_url']}) ---")
+                    else:
+                        self._append_log(rt, line)
             rc = await proc.wait()
             rt.exit_code = rc
             if rt.stopping:
@@ -438,6 +526,7 @@ class BotManager:
                 rt.proc = None
                 rt.pid = None
                 rt.started_at = None
+                rt.ui_manifest = None
             rt.stopping = False
 
     async def stop_bot(self, bot_id: str) -> dict[str, Any]:
@@ -517,6 +606,7 @@ class BotManager:
         rt.pid = None
         rt.started_at = None
         rt.job = None
+        rt.ui_manifest = None
         rt.status = "stopped"
         rt.last_error = ""
         rt.stopping = False

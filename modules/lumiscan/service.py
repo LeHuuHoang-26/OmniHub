@@ -16,7 +16,15 @@ from core.ocr_manager import OCRWorkerManager
 from core.paths import LUMI_DATA_DIR
 from modules.lumiscan.core.excel_parser import parse_excel_file
 from modules.lumiscan.core.exporter import export_csv, export_ics, export_json
-from modules.lumiscan.core.models import CourseItem, DEFAULT_PERIOD_SLOTS, pick_course_color
+from modules.lumiscan.core.models import (
+    CourseItem,
+    DEFAULT_PERIOD_SLOTS,
+    _sanitize_period_times,
+    compute_semester_time_info,
+    compute_week1_monday,
+    normalize_to_monday,
+    pick_course_color,
+)
 from modules.lumiscan.core.schedule_parser import (
     detect_conflicts,
     format_sessions,
@@ -105,6 +113,7 @@ class LumiScanService:
             self._storage.save_settings(settings)
 
         conflicts = detect_conflicts(active.courses)
+        time_info = compute_semester_time_info(active, settings.get("period_times"))
         return {
             "app_name": "LumiScan",
             "version": "2.0.0",
@@ -115,12 +124,15 @@ class LumiScanService:
                     "id": p.id,
                     "name": p.name,
                     "week1_monday": p.week1_monday,
+                    "anchor_week": p.anchor_week,
+                    "uses_custom_periods": bool(p.period_times),
                     "course_count": len(p.courses),
                 }
                 for p in profiles
             ],
             "active_profile": active.to_dict(),
             "conflicts": conflicts,
+            "time_info": time_info,
         }
 
     # --- Excel Pipeline (0 MB OCR) ---
@@ -352,19 +364,51 @@ class LumiScanService:
         self._storage.save_profiles(profiles)
         return self.get_app_state()
 
-    def create_profile(self, name: str, week1_monday: str = "") -> dict[str, Any]:
-        _, new_p = self._storage.create_profile(name, week1_monday)
+    def create_profile(
+        self,
+        name: str,
+        week1_monday: str = "",
+        anchor_week: int | None = None,
+        anchor_date: str = "",
+        period_times: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        resolved_anchor_week = max(1, int(anchor_week or 1))
+        if (anchor_date or "").strip():
+            resolved_w1 = compute_week1_monday(anchor_date, resolved_anchor_week)
+        else:
+            resolved_w1 = normalize_to_monday(week1_monday)
+        _, new_p = self._storage.create_profile(
+            name,
+            resolved_w1,
+            anchor_week=resolved_anchor_week,
+            period_times=_sanitize_period_times(period_times),
+        )
         settings = self._storage.load_settings()
         settings["active_profile_id"] = new_p.id
         self._storage.save_settings(settings)
         return self.get_app_state()
 
-    def update_profile_meta(self, profile_id: str, name: str, week1_monday: str = "") -> dict[str, Any]:
+    def update_profile_meta(
+        self,
+        profile_id: str,
+        name: str,
+        week1_monday: str = "",
+        anchor_week: int | None = None,
+        anchor_date: str = "",
+        period_times: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         profiles = self._storage.load_profiles()
         target = self._storage.get_profile(profiles, profile_id)
         if name.strip():
             target.name = name.strip()
-        target.week1_monday = (week1_monday or "").strip()
+        if anchor_week is not None:
+            target.anchor_week = max(1, int(anchor_week or 1))
+        if (anchor_date or "").strip():
+            target.week1_monday = compute_week1_monday(anchor_date, target.anchor_week)
+        else:
+            target.week1_monday = normalize_to_monday(week1_monday)
+        if period_times is not None:
+            target.period_times = _sanitize_period_times(period_times)
         self._storage.save_profiles(profiles)
         return self.get_app_state()
 
@@ -391,6 +435,14 @@ class LumiScanService:
         for k in ("theme", "show_sunday", "timetable_fit", "active_profile_id", "period_times"):
             if k in settings_dict:
                 current[k] = settings_dict[k]
+        if "notify_enabled" in settings_dict:
+            current["notify_enabled"] = bool(settings_dict["notify_enabled"])
+        if "notify_lead_minutes" in settings_dict:
+            try:
+                lead = int(settings_dict["notify_lead_minutes"])
+                current["notify_lead_minutes"] = max(5, min(60, lead))
+            except (TypeError, ValueError):
+                pass
         if "ui_scale" in settings_dict:
             try:
                 val = round(float(settings_dict["ui_scale"]), 2)
@@ -415,7 +467,7 @@ class LumiScanService:
         if fmt == "ics":
             content = export_ics(
                 profile.courses,
-                period_times=settings.get("period_times"),
+                period_times=profile.period_times or settings.get("period_times"),
                 week1_monday=profile.week1_monday,
             )
             return content, f"{safe_name}_LichHoc.ics", "text/calendar; charset=utf-8"

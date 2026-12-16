@@ -18,6 +18,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "timetable_fit": True,
     "active_profile_id": "default",
     "ui_scale": 1.0,
+    "notify_enabled": True,
+    "notify_lead_minutes": 15,
     "period_times": DEFAULT_PERIOD_SLOTS,
 }
 
@@ -182,12 +184,20 @@ class LocalStorage:
                 return p
         return profiles[0]
 
-    def create_profile(self, name: str, week1_monday: str = "") -> tuple[list[ScheduleProfile], ScheduleProfile]:
+    def create_profile(
+        self,
+        name: str,
+        week1_monday: str = "",
+        anchor_week: int = 1,
+        period_times: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[ScheduleProfile], ScheduleProfile]:
         profiles = self.load_profiles()
         new_p = ScheduleProfile(
             id=f"sem_{uuid.uuid4().hex[:8]}",
             name=(name or "Học kỳ mới").strip(),
             week1_monday=(week1_monday or "").strip(),
+            anchor_week=max(1, int(anchor_week or 1)),
+            period_times=list(period_times or []),
             courses=[],
         )
         profiles.append(new_p)

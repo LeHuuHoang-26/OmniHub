@@ -4,7 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LumiScan</title>
-  <link rel="stylesheet" href="/modules/lumiscan/static/styles.css?v=7" />
+  <script>
+    try {
+      if (window.parent && window.parent !== window) {
+        var _pt = window.parent.document.documentElement.getAttribute("data-theme");
+        if (_pt === "dark" || _pt === "light") document.documentElement.setAttribute("data-theme", _pt);
+      }
+    } catch (_e) {}
+  </script>
+  <link rel="stylesheet" href="/static/tokens.css?v=1" />
+  <link rel="stylesheet" href="/modules/lumiscan/static/styles.css?v=14" />
 </head>
 <body>
   <div class="app-shell">
@@ -63,20 +72,11 @@
     <main class="main-area">
       <!-- VIEW 1: TIMETABLE -->
       <section id="view-timetable" class="view active">
-        <header class="topbar">
-          <div class="topbar-heading">
+        <header class="topbar tt-topbar">
+          <div class="tt-topbar-row">
             <div class="title-line">
               <h1 id="ttProfileTitle" class="page-title">Thời khóa biểu</h1>
-              <span id="todayBadge" class="today-badge"></span>
-            </div>
-            <div id="ttStatsRow" class="stats-row"></div>
-          </div>
-          <div class="topbar-actions">
-            <div class="week-controls">
-              <button id="btnWeekAll" class="btn btn-sm btn-ghost active">Tất cả tuần</button>
-              <button id="btnWeekPrev" class="btn btn-sm btn-ghost" title="Tuần trước">&lsaquo;</button>
-              <select id="weekSelect" class="select-input select-sm"></select>
-              <button id="btnWeekNext" class="btn btn-sm btn-ghost" title="Tuần sau">&rsaquo;</button>
+              <span id="nowStatusPill" class="now-status-pill hidden"></span>
             </div>
             <div class="action-group">
               <button id="btnQuickCapture" class="btn btn-primary btn-sm">+ Capture ảnh</button>
@@ -84,7 +84,17 @@
               <button id="btnAskAiModal" class="btn btn-secondary btn-sm">&#10024; Hỏi AI</button>
               <button id="btnExportPng" class="btn btn-secondary btn-sm">PNG</button>
               <button id="btnExportIcs" class="btn btn-secondary btn-sm">.ICS</button>
-              <button id="btnExportCsv" class="btn btn-ghost btn-sm">CSV</button>
+              <button id="btnExportCsv" class="btn btn-secondary btn-sm">CSV</button>
+            </div>
+          </div>
+          <div class="tt-topbar-row tt-topbar-sub">
+            <div id="ttStatsRow" class="stats-row"></div>
+            <div class="week-controls">
+              <button id="btnWeekAll" class="btn btn-sm btn-ghost active">Tất cả tuần</button>
+              <button id="btnWeekCurrent" class="btn btn-sm btn-ghost" title="Chuyển tới tuần hiện tại của học kỳ">Tuần này</button>
+              <button id="btnWeekPrev" class="btn btn-sm btn-ghost" title="Tuần trước">&lsaquo;</button>
+              <select id="weekSelect" class="select-input select-sm"></select>
+              <button id="btnWeekNext" class="btn btn-sm btn-ghost" title="Tuần sau">&rsaquo;</button>
             </div>
           </div>
         </header>
@@ -301,8 +311,9 @@
       <!-- VIEW 3: COURSES LIST -->
       <section id="view-courses" class="view">
         <header class="topbar">
-          <div>
+          <div class="title-line">
             <h1 class="page-title">Danh sách học phần</h1>
+            <span id="coursesSummaryBadge" class="stat-pill">0 môn · 0 tín chỉ</span>
           </div>
           <div class="topbar-actions">
             <input id="courseSearchInput" type="text" class="text-input text-sm" placeholder="Tìm nhanh môn học..." />
@@ -339,7 +350,7 @@
 
         <div class="settings-grid">
           <div class="settings-card">
-            <h3>Hiển thị</h3>
+            <h3>Hiển thị &amp; Thông báo</h3>
             <div class="setting-row">
               <div>
                 <div class="setting-title">Tỷ lệ hiển thị</div>
@@ -370,6 +381,30 @@
                 <span class="slider"></span>
               </label>
             </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">Thông báo Windows trước giờ học</div>
+                <p class="setting-desc">Chỉ báo khi hôm nay có lịch học</p>
+              </div>
+              <label class="switch">
+                <input id="chkNotifyEnabled" type="checkbox" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">Nhắc trước giờ vào lớp</div>
+              </div>
+              <div class="action-group">
+                <select id="selNotifyLead" class="select-input select-sm">
+                  <option value="5">5 phút</option>
+                  <option value="10">10 phút</option>
+                  <option value="15" selected>15 phút</option>
+                  <option value="30">30 phút</option>
+                </select>
+                <button id="btnTestNotify" type="button" class="btn btn-secondary btn-xs">Thử</button>
+              </div>
+            </div>
           </div>
 
           <div class="settings-card">
@@ -379,10 +414,24 @@
                 <label for="setProfileName">Tên học kỳ / hồ sơ</label>
                 <input id="setProfileName" type="text" class="text-input" />
               </div>
+              <div class="form-grid two-col">
+                <div class="form-field">
+                  <label for="setAnchorWeek">Tuần mốc</label>
+                  <input id="setAnchorWeek" type="number" min="1" max="53" value="1" class="text-input" />
+                </div>
+                <div class="form-field">
+                  <label for="setAnchorDate">Ngày thuộc tuần mốc</label>
+                  <input id="setAnchorDate" type="date" class="text-input" />
+                </div>
+              </div>
+              <div class="sem-quick-row">
+                <button id="btnSetAnchorToday" type="button" class="btn btn-secondary btn-xs">Hôm nay = tuần mốc</button>
+              </div>
               <div class="form-field">
-                <label for="setWeek1Monday">Ngày thứ Hai của Tuần 1</label>
+                <label for="setWeek1Monday">Ngày thứ Hai của Tuần 1 (tự đồng bộ)</label>
                 <input id="setWeek1Monday" type="date" class="text-input" />
               </div>
+              <div id="setSemesterPreview" class="semester-preview-box"></div>
             </div>
             <div class="settings-card-actions">
               <button id="btnSaveProfileMeta" class="btn btn-primary btn-sm">Lưu thông tin học kỳ</button>
@@ -391,10 +440,17 @@
             </div>
           </div>
 
-          <div class="settings-card full-span">
+          <div id="periodSettingsCard" class="settings-card full-span">
             <div class="card-head-row">
-              <div>
+              <div class="period-head-meta">
                 <h3>Khung giờ tiết học</h3>
+                <div class="period-scope-row">
+                  <select id="periodScopeSelect" class="select-input select-sm">
+                    <option value="global">Áp dụng chung (mặc định)</option>
+                    <option value="profile">Riêng cho học kỳ đang chọn</option>
+                  </select>
+                  <span id="periodScopeBadge" class="badge-count">Dùng chung</span>
+                </div>
               </div>
               <div class="action-group">
                 <button id="btnResetPeriods" class="btn btn-ghost btn-sm">Khôi phục giờ chuẩn</button>
@@ -474,9 +530,15 @@
           <label for="newProfileName">Tên học kỳ</label>
           <input id="newProfileName" type="text" class="text-input" placeholder="HK2 2025-2026" />
         </div>
-        <div class="form-field">
-          <label for="newProfileWeek1">Ngày thứ Hai của Tuần 1</label>
-          <input id="newProfileWeek1" type="date" class="text-input" />
+        <div class="form-grid two-col">
+          <div class="form-field">
+            <label for="newProfileAnchorWeek">Tuần mốc</label>
+            <input id="newProfileAnchorWeek" type="number" min="1" max="53" value="1" class="text-input" />
+          </div>
+          <div class="form-field">
+            <label for="newProfileWeek1">Ngày thuộc tuần mốc</label>
+            <input id="newProfileWeek1" type="date" class="text-input" />
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -536,9 +598,52 @@
     </div>
   </div>
 
+  <!-- Semester Date & Time Modal -->
+  <div id="semesterTimeModal" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h3>Ngày &amp; giờ học kỳ</h3>
+        <button id="btnCloseSemesterTimeModal" class="icon-btn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="semModalLiveClock" class="sem-modal-clock"></div>
+        <div class="form-grid two-col">
+          <div class="form-field">
+            <label for="semModalAnchorWeek">Tuần mốc</label>
+            <input id="semModalAnchorWeek" type="number" min="1" max="53" value="1" class="text-input" />
+          </div>
+          <div class="form-field">
+            <label for="semModalAnchorDate">Ngày thuộc tuần mốc</label>
+            <input id="semModalAnchorDate" type="date" class="text-input" />
+          </div>
+        </div>
+        <div class="sem-quick-row">
+          <button id="btnSemModalTodayIsWeek" type="button" class="btn btn-secondary btn-xs">Đặt hôm nay là Tuần 1</button>
+          <button id="btnSemModalClearDate" type="button" class="btn btn-ghost btn-xs">Xóa mốc ngày</button>
+        </div>
+        <div class="form-field">
+          <label for="semModalWeek1Monday">Ngày thứ Hai của Tuần 1 (tự đồng bộ)</label>
+          <input id="semModalWeek1Monday" type="date" class="text-input" />
+        </div>
+        <div id="semModalPreview" class="semester-preview-box"></div>
+        <div class="sem-period-shortcut">
+          <span id="semModalPeriodSummary" class="meta-text">Khung giờ: Dùng chung</span>
+          <button id="btnSemModalOpenPeriods" type="button" class="btn btn-secondary btn-xs">Chỉnh khung giờ tiết học</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <div class="action-group">
+          <button id="btnCancelSemesterTimeModal" class="btn btn-ghost btn-sm">Hủy</button>
+          <button id="btnSaveSemesterTimeModal" class="btn btn-primary btn-sm">Lưu ngày giờ</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/modules/lumiscan/static/app.js?v=9"></script>
+  <script type="module" src="/modules/lumiscan/static/js/main.js?v=4"></script>
 </body>
 </html>

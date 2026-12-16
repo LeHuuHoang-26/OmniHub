@@ -19,10 +19,18 @@ import uuid
 
 import httpx
 
-from core.paths import DATA_DIR, find_deno, get_python_exe
+from core.paths import DATA_DIR, build_internal_cmd, find_deno
 from core.win_job import SUBPROCESS_FLAGS, assign_pid_to_job
 from .config import load_fb_config
-from .downloader import _USER_AGENT, _decode_json_url, extract_photo_urls_from_html
+from .downloader import (
+    FB_MEDIA_HEADERS,
+    FB_NAV_HEADERS,
+    _USER_AGENT,
+    _decode_json_url,
+    _photo_dedupe_key,
+    extract_photo_urls_from_html,
+    extract_scoped_fb_post_data,
+)
 from .url_utils import canonical_dedupe_key, classify_facebook_url, extract_facebook_url
 
 logger = logging.getLogger(__name__)
@@ -52,6 +60,40 @@ def get_fb_thumbs_dir() -> Path:
     return d
 
 
+def _prune_thumbs_dir(thumbs_dir: Path, *, max_files: int = 60, max_bytes: int = 12 * 1024 * 1024) -> None:
+    """Keep disk thumbnail cache bounded so data/fb_thumbs never accumulates unboundedly."""
+    try:
+        entries: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        for p in thumbs_dir.iterdir():
+            if not p.is_file():
+                continue
+            if p.suffix.lower() == ".tmp":
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                continue
+            try:
+                st = p.stat()
+                entries.append((st.st_mtime, st.st_size, p))
+                total_bytes += st.st_size
+            except OSError:
+                continue
+        if len(entries) <= max_files and total_bytes <= max_bytes:
+            return
+        entries.sort(key=lambda row: row[0])
+        while entries and (len(entries) > max_files or total_bytes > max_bytes):
+            _mt, sz, old_p = entries.pop(0)
+            try:
+                old_p.unlink()
+                total_bytes = max(0, total_bytes - sz)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _clean_fb_title(raw: str) -> str:
     text = html.unescape(re.sub(r"\s+", " ", (raw or "").strip()))
     for suffix in (" | Facebook", " - Facebook", " on Facebook"):
@@ -69,6 +111,7 @@ def parse_facebook_html_preview(url: str, html_text: str, media_kind: str | None
             "description": "",
             "thumb_url": "",
             "video_url": "",
+            "video_hd_url": "",
             "photo_urls": [],
             "duration": None,
             "media_type": "video" if kind == "video" else "photo",
@@ -103,9 +146,11 @@ def parse_facebook_html_preview(url: str, html_text: str, media_kind: str | None
                 video_urls_by_tier[tier] = decoded
 
     og_video = meta.get("og:video:secure_url") or meta.get("og:video") or ""
+    video_sd_url = video_urls_by_tier.get("sd", "")
+    video_hd_url = video_urls_by_tier.get("hd", "")
     video_url = (
-        video_urls_by_tier.get("sd")
-        or video_urls_by_tier.get("hd")
+        video_sd_url
+        or video_hd_url
         or (og_video if og_video.startswith(("http://", "https://")) else "")
     )
 
@@ -120,12 +165,28 @@ def parse_facebook_html_preview(url: str, html_text: str, media_kind: str | None
             pass
 
     photo_urls = extract_photo_urls_from_html(html_text)
+    scoped_post = extract_scoped_fb_post_data(html_text)
+    if scoped_post.get("full_text") and len(scoped_post["full_text"]) > len(description):
+        description = scoped_post["full_text"]
     og_image = meta.get("og:image") or meta.get("twitter:image") or ""
     if not og_image and photo_urls:
         og_image = photo_urls[0]
 
-    # For pure video posts, keep video thumbnail rather than mistaking poster frame for an album
-    if video_url or kind == "video":
+    # When a video is present, drop its poster thumbnail from photo_urls while keeping real attached photos
+    if video_url and photo_urls:
+        poster_key = _photo_dedupe_key(og_image) if og_image.startswith(("http://", "https://")) else ""
+        filtered_photos: list[str] = []
+        for p_url in photo_urls:
+            if "t15.5256-10" in p_url.lower():
+                continue
+            if poster_key and _photo_dedupe_key(p_url) == poster_key:
+                continue
+            filtered_photos.append(p_url)
+        photo_urls = filtered_photos
+
+    if video_url and photo_urls:
+        media_type = "mixed"
+    elif video_url or kind == "video":
         media_type = "video"
     elif photo_urls or kind in ("photo", "direct_image"):
         media_type = "photo"
@@ -140,6 +201,7 @@ def parse_facebook_html_preview(url: str, html_text: str, media_kind: str | None
         "description": description,
         "thumb_url": og_image,
         "video_url": video_url,
+        "video_hd_url": video_hd_url if video_hd_url != video_url else "",
         "photo_urls": photo_urls,
         "duration": duration,
         "media_type": media_type,
@@ -182,7 +244,7 @@ class FBPreviewService:
     _PREVIEW_CACHE_MAX = 150
     _PREVIEW_CACHE_TTL = 600.0
     _TOKEN_CACHE_MAX = 300
-    _MAX_HTML_BYTES = 1_500_000
+    _MAX_HTML_BYTES = 3_500_000
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
@@ -210,11 +272,7 @@ class FBPreviewService:
                     follow_redirects=True,
                     timeout=httpx.Timeout(connect=6.0, read=12.0, write=6.0, pool=6.0),
                     limits=httpx.Limits(max_connections=16, max_keepalive_connections=12),
-                    headers={
-                        "User-Agent": _USER_AGENT,
-                        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                    },
+                    headers=FB_NAV_HEADERS,
                 )
             return self._client
 
@@ -258,6 +316,7 @@ class FBPreviewService:
         thumb_url: str,
         photo_urls: list[str],
         video_url: str,
+        video_hd_url: str = "",
         cookies_file: str,
     ) -> str:
         token = uuid.uuid4().hex[:16]
@@ -265,6 +324,7 @@ class FBPreviewService:
             "thumb_url": thumb_url,
             "photo_urls": list(photo_urls),
             "video_url": video_url,
+            "video_hd_url": video_hd_url,
             "cookies_file": cookies_file,
         }
         self._tokens.move_to_end(token)
@@ -272,39 +332,68 @@ class FBPreviewService:
             self._tokens.popitem(last=False)
         return token
 
-    async def _probe_html_fast(self, url: str, media_kind: str, cookies_file: str) -> dict[str, Any]:
-        client = await self._get_client()
-        cookies = self._load_cookies(cookies_file)
+    async def _probe_html_with_headers(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        cookies: httpx.Cookies | None,
+        headers: dict[str, str],
+    ) -> tuple[int, str, str, bytes]:
         chunks: list[bytes] = []
         total = 0
-        async with client.stream("GET", url, cookies=cookies) as resp:
+        async with client.stream("GET", url, cookies=cookies, headers=headers) as resp:
+            status = resp.status_code
+            if status in (400, 403):
+                return status, str(resp.url), "", b""
             resp.raise_for_status()
             ctype = (resp.headers.get("content-type") or "").lower()
+            final_url = str(resp.url)
             if "image/" in ctype:
-                return {
-                    "title": Path(urlparse(url).path).name or "Facebook Image",
-                    "description": "",
-                    "thumb_url": str(resp.url),
-                    "video_url": "",
-                    "photo_urls": [str(resp.url)],
-                    "duration": None,
-                    "media_type": "photo",
-                }
+                return status, final_url, ctype, b""
             async for chunk in resp.aiter_bytes(chunk_size=32768):
                 chunks.append(chunk)
                 total += len(chunk)
                 if total >= self._MAX_HTML_BYTES:
                     break
-        html_text = b"".join(chunks).decode("utf-8", errors="replace")
-        parsed = parse_facebook_html_preview(url, html_text, media_kind=media_kind)
-        return parsed
+        return status, final_url, ctype, b"".join(chunks)
+
+    async def _probe_html_fast(self, url: str, media_kind: str, cookies_file: str) -> dict[str, Any]:
+        client = await self._get_client()
+        cookies = self._load_cookies(cookies_file)
+        status, final_url, ctype, raw_bytes = await self._probe_html_with_headers(
+            client, url, cookies, FB_NAV_HEADERS
+        )
+        if status in (400, 403):
+            crawler_headers = {
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept": "text/html,application/xhtml+xml",
+            }
+            status, final_url, ctype, raw_bytes = await self._probe_html_with_headers(
+                client, url, cookies, crawler_headers
+            )
+            if status >= 400:
+                raise RuntimeError(
+                    f"Facebook từ chối truy cập bài viết (HTTP {status}) — bài viết có thể riêng tư hoặc cần file cookies.txt."
+                )
+
+        if "image/" in ctype:
+            return {
+                "title": Path(urlparse(final_url or url).path).name or "Facebook Image",
+                "description": "",
+                "thumb_url": final_url,
+                "video_url": "",
+                "video_hd_url": "",
+                "photo_urls": [final_url],
+                "duration": None,
+                "media_type": "photo",
+            }
+        html_text = raw_bytes.decode("utf-8", errors="replace")
+        return parse_facebook_html_preview(final_url or url, html_text, media_kind=media_kind)
 
     async def _probe_ytdlp_fast(self, url: str, cookies_file: str) -> dict[str, Any] | None:
         deno_exe = find_deno()
         cmd = [
-            get_python_exe(windowless=False),
-            "-m",
-            "yt_dlp",
+            *build_internal_cmd("ytdlp"),
             "--dump-single-json",
             "--no-warnings",
             "--no-playlist",
@@ -413,6 +502,7 @@ class FBPreviewService:
                 has_thumb=True,
                 photo_count=1,
                 has_video=False,
+                has_video_hd=False,
                 source="direct_image",
                 error="",
             )
@@ -426,6 +516,15 @@ class FBPreviewService:
             html_err = ""
             try:
                 info = await self._probe_html_fast(url, media_kind=media_kind, cookies_file=cookies_file)
+            except httpx.HTTPStatusError as exc:
+                html_err = (
+                    f"Facebook từ chối truy cập bài viết (HTTP {exc.response.status_code}) "
+                    "— bài viết có thể riêng tư hoặc cần file cookies.txt."
+                )
+            except httpx.TimeoutException:
+                html_err = "Quá thời gian kết nối Facebook."
+            except httpx.RequestError:
+                html_err = "Không thể kết nối tới Facebook. Vui lòng kiểm tra mạng."
             except Exception as exc:
                 html_err = str(exc)
 
@@ -439,6 +538,7 @@ class FBPreviewService:
                         "description": yt_info.get("description") or info.get("description") or "",
                         "thumb_url": yt_info.get("thumb_url") or info.get("thumb_url") or "",
                         "video_url": yt_info.get("video_url") or info.get("video_url") or "",
+                        "video_hd_url": info.get("video_hd_url") or "",
                         "photo_urls": info.get("photo_urls") or [],
                         "duration": yt_info.get("duration") if yt_info.get("duration") is not None else info.get("duration"),
                         "media_type": "video" if yt_info.get("video_url") else (info.get("media_type") or "video"),
@@ -447,7 +547,13 @@ class FBPreviewService:
             photo_urls: list[str] = list(info.get("photo_urls") or [])
             thumb_url = str(info.get("thumb_url") or "")
             video_url = str(info.get("video_url") or "")
-            media_type = str(info.get("media_type") or ("video" if video_url else "photo"))
+            video_hd_url = str(info.get("video_hd_url") or "")
+            if video_hd_url == video_url:
+                video_hd_url = ""
+            if video_url and photo_urls:
+                media_type = "mixed"
+            else:
+                media_type = str(info.get("media_type") or ("video" if video_url else "photo"))
             if not thumb_url and photo_urls:
                 thumb_url = photo_urls[0]
 
@@ -455,6 +561,7 @@ class FBPreviewService:
                 thumb_url=thumb_url,
                 photo_urls=photo_urls,
                 video_url=video_url,
+                video_hd_url=video_hd_url,
                 cookies_file=cookies_file,
             )
 
@@ -473,6 +580,7 @@ class FBPreviewService:
                 has_thumb=bool(thumb_url),
                 photo_count=len(photo_urls),
                 has_video=bool(video_url),
+                has_video_hd=bool(video_hd_url),
                 source=source,
                 error=err_msg,
             )
@@ -501,12 +609,14 @@ class FBPreviewService:
         has_thumb: bool,
         photo_count: int,
         has_video: bool,
+        has_video_hd: bool = False,
         source: str,
         error: str,
     ) -> dict[str, Any]:
         thumb_proxy = f"/api/fb/preview-media?token={token}&kind=thumb" if has_thumb else ""
         photo_proxies = [f"/api/fb/preview-media?token={token}&kind=photo&idx={i}" for i in range(photo_count)]
         video_proxy = f"/api/fb/preview-media?token={token}&kind=video" if has_video else ""
+        video_hd_proxy = f"/api/fb/preview-media?token={token}&kind=video&q=hd" if (has_video and has_video_hd) else ""
         return {
             "url": url,
             "token": token,
@@ -518,6 +628,7 @@ class FBPreviewService:
             "thumb_proxy_url": thumb_proxy,
             "photo_proxy_urls": photo_proxies,
             "video_proxy_url": video_proxy,
+            "video_hd_proxy_url": video_hd_proxy,
             "photo_count": photo_count,
             "has_video": has_video,
             "source": source,
@@ -615,7 +726,7 @@ class FBPreviewService:
             cookies = self._load_cookies(cookies_file)
             tmp_path = thumbs_dir / f"{digest}.{uuid.uuid4().hex[:6]}.tmp"
             try:
-                resp = await client.get(remote_url, cookies=cookies)
+                resp = await client.get(remote_url, cookies=cookies, headers=FB_MEDIA_HEADERS)
                 resp.raise_for_status()
                 if not resp.content:
                     return None
@@ -630,6 +741,7 @@ class FBPreviewService:
                 dest = thumbs_dir / f"{digest}{ext}"
                 tmp_path.write_bytes(resp.content)
                 os.replace(tmp_path, dest)
+                _prune_thumbs_dir(thumbs_dir)
                 return dest
             except Exception:
                 if tmp_path.exists():
@@ -645,16 +757,22 @@ class FBPreviewService:
         except Exception:
             pass
 
-    async def open_video_stream(self, token: str, range_header: str | None = None) -> httpx.Response | None:
+    async def open_video_stream(
+        self,
+        token: str,
+        range_header: str | None = None,
+        quality: str = "sd",
+    ) -> httpx.Response | None:
         entry = self._tokens.get(token)
         if not entry or not entry.get("video_url"):
             return None
+        target_url = (entry.get("video_hd_url") or entry["video_url"]) if quality == "hd" else entry["video_url"]
         client = await self._get_client()
         cookies = self._load_cookies(entry.get("cookies_file", ""))
-        headers: dict[str, str] = {"Accept": "*/*"}
+        headers: dict[str, str] = dict(FB_MEDIA_HEADERS)
         if range_header:
             headers["Range"] = range_header
-        req = client.build_request("GET", entry["video_url"], headers=headers, cookies=cookies)
+        req = client.build_request("GET", target_url, headers=headers, cookies=cookies)
         return await client.send(req, stream=True)
 
 

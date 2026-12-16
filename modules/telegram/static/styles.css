@@ -1,42 +1,22 @@
 :root {
-  --bg-root: #FAF6F0;
-  --bg-surface: #FFFDFA;
-  --bg-elevated: #F3ECE2;
-  --bg-hover: #EDE3D5;
-  --border: #EAE0D2;
-  --text-main: #3A322C;
-  --text-muted: #84786D;
-  --accent: #E07A5F;
-  --accent-hover: #CE674C;
-  --accent-soft: rgba(224, 122, 95, 0.14);
-  --accent-border: rgba(224, 122, 95, 0.35);
-  --green: #5D9B7E;
-  --green-bg: rgba(93, 155, 126, 0.14);
-  --warn: #D99B26;
-  --warn-bg: rgba(217, 155, 38, 0.16);
-  --danger: #D15353;
-  --danger-bg: rgba(209, 83, 83, 0.12);
+  --bg-root: var(--omni-bg);
+  --bg-surface: var(--omni-surface);
+  --bg-elevated: var(--omni-surface-2);
+  --bg-hover: var(--omni-surface-hover);
+  --border: var(--omni-border);
+  --text-main: var(--omni-text);
+  --text-muted: var(--omni-muted);
+  --accent: var(--omni-accent);
+  --accent-hover: var(--omni-accent-hover);
+  --accent-soft: var(--omni-accent-tint);
+  --accent-border: var(--omni-accent-border);
+  --green: var(--omni-ok);
+  --green-bg: var(--omni-ok-bg);
+  --warn: var(--omni-warn);
+  --warn-bg: var(--omni-warn-bg);
+  --danger: var(--omni-danger);
+  --danger-bg: var(--omni-danger-bg);
   --radius: 12px;
-}
-
-html[data-theme="dark"] {
-  --bg-root: #1B1816;
-  --bg-surface: #25211E;
-  --bg-elevated: #2F2A26;
-  --bg-hover: #38322D;
-  --border: #3B342F;
-  --text-main: #F4ECE2;
-  --text-muted: #A99E93;
-  --accent: #EB8E75;
-  --accent-hover: #F2A089;
-  --accent-soft: rgba(235, 142, 117, 0.16);
-  --accent-border: rgba(235, 142, 117, 0.42);
-  --green: #79C2A2;
-  --green-bg: rgba(121, 194, 162, 0.15);
-  --warn: #DFA85A;
-  --warn-bg: rgba(223, 168, 90, 0.16);
-  --danger: #F28B82;
-  --danger-bg: rgba(242, 139, 130, 0.15);
 }
 
 * {

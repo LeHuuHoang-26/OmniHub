@@ -11,47 +11,88 @@ from pathlib import Path
 import time
 from typing import Any
 
-from telethon import TelegramClient
-from telethon.errors import (
-    ApiIdInvalidError,
-    FloodWaitError,
-    PasswordHashInvalidError,
-    PhoneCodeExpiredError,
-    PhoneCodeInvalidError,
-    PhoneNumberInvalidError,
-    SessionPasswordNeededError,
-)
-from telethon.tl.types import (
-    Channel,
-    Chat,
-    DocumentAttributeFilename,
-    DocumentAttributeImageSize,
-    DocumentAttributeVideo,
-    InputMessagesFilterDocument,
-    InputMessagesFilterPhotoVideo,
-    InputMessagesFilterPhotos,
-    InputMessagesFilterVideo,
-    PeerChannel,
-    PhotoCachedSize,
-    PhotoSize,
-    PhotoSizeProgressive,
-    PhotoStrippedSize,
-    User,
-)
-from telethon.utils import get_peer_id, stripped_photo_to_jpg
-
 from .config import get_data_dir, get_previews_dir, get_thumbs_dir, load_config, save_config
 from .link_parser import _IMAGE_MIME_TO_EXT, build_media_filename, parse_telegram_links
 from .video_converter import is_ffmpeg_available
 
 logger = logging.getLogger(__name__)
 
-try:
-    import cryptg  # noqa: F401
+_TELETHON_READY = False
+CRYPTG_ENABLED = False
 
-    CRYPTG_ENABLED = True
-except ImportError:
-    CRYPTG_ENABLED = False
+
+def _ensure_telethon() -> None:
+    """Lazy-load Telethon only when Telegram functionality is actually used."""
+    global _TELETHON_READY, CRYPTG_ENABLED
+    if _TELETHON_READY:
+        return
+
+    from telethon import TelegramClient as _TelegramClient
+    from telethon.errors import (
+        ApiIdInvalidError as _ApiIdInvalidError,
+        FloodWaitError as _FloodWaitError,
+        PasswordHashInvalidError as _PasswordHashInvalidError,
+        PhoneCodeExpiredError as _PhoneCodeExpiredError,
+        PhoneCodeInvalidError as _PhoneCodeInvalidError,
+        PhoneNumberInvalidError as _PhoneNumberInvalidError,
+        SessionPasswordNeededError as _SessionPasswordNeededError,
+    )
+    from telethon.tl.types import (
+        Channel as _Channel,
+        Chat as _Chat,
+        DocumentAttributeFilename as _DocumentAttributeFilename,
+        DocumentAttributeImageSize as _DocumentAttributeImageSize,
+        DocumentAttributeVideo as _DocumentAttributeVideo,
+        InputMessagesFilterDocument as _InputMessagesFilterDocument,
+        InputMessagesFilterPhotoVideo as _InputMessagesFilterPhotoVideo,
+        InputMessagesFilterPhotos as _InputMessagesFilterPhotos,
+        InputMessagesFilterVideo as _InputMessagesFilterVideo,
+        PeerChannel as _PeerChannel,
+        PhotoCachedSize as _PhotoCachedSize,
+        PhotoSize as _PhotoSize,
+        PhotoSizeProgressive as _PhotoSizeProgressive,
+        PhotoStrippedSize as _PhotoStrippedSize,
+        User as _User,
+    )
+    from telethon.utils import get_peer_id as _get_peer_id, stripped_photo_to_jpg as _stripped_photo_to_jpg
+
+    g = globals()
+    g.update(
+        {
+            "TelegramClient": _TelegramClient,
+            "ApiIdInvalidError": _ApiIdInvalidError,
+            "FloodWaitError": _FloodWaitError,
+            "PasswordHashInvalidError": _PasswordHashInvalidError,
+            "PhoneCodeExpiredError": _PhoneCodeExpiredError,
+            "PhoneCodeInvalidError": _PhoneCodeInvalidError,
+            "PhoneNumberInvalidError": _PhoneNumberInvalidError,
+            "SessionPasswordNeededError": _SessionPasswordNeededError,
+            "Channel": _Channel,
+            "Chat": _Chat,
+            "DocumentAttributeFilename": _DocumentAttributeFilename,
+            "DocumentAttributeImageSize": _DocumentAttributeImageSize,
+            "DocumentAttributeVideo": _DocumentAttributeVideo,
+            "InputMessagesFilterDocument": _InputMessagesFilterDocument,
+            "InputMessagesFilterPhotoVideo": _InputMessagesFilterPhotoVideo,
+            "InputMessagesFilterPhotos": _InputMessagesFilterPhotos,
+            "InputMessagesFilterVideo": _InputMessagesFilterVideo,
+            "PeerChannel": _PeerChannel,
+            "PhotoCachedSize": _PhotoCachedSize,
+            "PhotoSize": _PhotoSize,
+            "PhotoSizeProgressive": _PhotoSizeProgressive,
+            "PhotoStrippedSize": _PhotoStrippedSize,
+            "User": _User,
+            "get_peer_id": _get_peer_id,
+            "stripped_photo_to_jpg": _stripped_photo_to_jpg,
+        }
+    )
+    try:
+        import cryptg  # noqa: F401
+
+        CRYPTG_ENABLED = True
+    except ImportError:
+        CRYPTG_ENABLED = False
+    _TELETHON_READY = True
 
 
 class TelegramService:
@@ -129,6 +170,7 @@ class TelegramService:
         await self.disconnect_idle()
 
     async def _init_client(self, api_id: int, api_hash: str) -> None:
+        _ensure_telethon()
         async with self._lock:
             if self.client is not None:
                 try:
@@ -156,6 +198,7 @@ class TelegramService:
                 self.client = client
 
     async def _ensure_connected(self) -> TelegramClient:
+        _ensure_telethon()
         self.touch()
         if self.client is None:
             cfg = load_config()
@@ -458,6 +501,7 @@ class TelegramService:
 
     @staticmethod
     def get_photo_dimensions_and_size(photo: Any) -> tuple[int | None, int | None, int]:
+        _ensure_telethon()
         sizes = getattr(photo, "sizes", None) or []
         best_w: int | None = None
         best_h: int | None = None
@@ -485,6 +529,7 @@ class TelegramService:
 
     @staticmethod
     def extract_stripped_thumb_data_uri(msg: Any) -> str | None:
+        _ensure_telethon()
         sizes: list[Any] = []
         if getattr(msg, "photo", None) is not None:
             sizes = getattr(msg.photo, "sizes", None) or []
@@ -510,6 +555,7 @@ class TelegramService:
 
     @classmethod
     def serialize_media_message(cls, msg: Any, chat_id: int, chat_title: str) -> dict[str, Any]:
+        _ensure_telethon()
         caption = msg.message or ""
         orig_name = None
         duration = None
@@ -794,6 +840,7 @@ class TelegramService:
 
     @staticmethod
     def _pick_photo_thumb(photo: Any) -> Any:
+        _ensure_telethon()
         sizes = getattr(photo, "sizes", None) or []
         by_type = {getattr(s, "type", ""): s for s in sizes if not isinstance(s, PhotoStrippedSize)}
         for pref in ("m", "s", "x", "y"):
@@ -806,6 +853,7 @@ class TelegramService:
 
     @staticmethod
     def _pick_doc_thumb(doc: Any) -> Any:
+        _ensure_telethon()
         thumbs = getattr(doc, "thumbs", None) or []
         non_stripped = [s for s in thumbs if not isinstance(s, PhotoStrippedSize)]
         by_type = {getattr(s, "type", ""): s for s in non_stripped}
@@ -818,6 +866,7 @@ class TelegramService:
 
     @staticmethod
     def _pick_photo_preview_size(photo: Any) -> Any | None:
+        _ensure_telethon()
         sizes = getattr(photo, "sizes", None) or []
         by_type = {getattr(s, "type", ""): s for s in sizes if not isinstance(s, PhotoStrippedSize)}
         for pref in ("y", "x", "w"):

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import html
 from http.cookiejar import MozillaCookieJar
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,10 +17,7 @@ import uuid
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
-from bs4 import BeautifulSoup
-import requests
-
-from core.paths import find_deno, find_ffmpeg, get_python_exe
+from core.paths import build_internal_cmd, find_deno, find_ffmpeg
 from core.resource_manager import resource_manager
 from core.win_job import SUBPROCESS_FLAGS, assign_pid_to_job
 from .config import FBConfig, load_fb_config
@@ -30,11 +28,34 @@ logger = logging.getLogger(__name__)
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/134.0.0.0 Safari/537.36"
 )
 
+FB_NAV_HEADERS: dict[str, str] = {
+    "User-Agent": _USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+    "sec-ch-ua": '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
+
+FB_MEDIA_HEADERS: dict[str, str] = {
+    "User-Agent": _USER_AGENT,
+    "Accept": "*/*",
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.facebook.com/",
+    "Sec-Fetch-Mode": "no-cors",
+    "Sec-Fetch-Site": "cross-site",
+}
+
 _THUMB_OR_ASSET_RE = re.compile(
-    r"(emoji\.php|static\.xx\.fbcdn\.net|/rsrc\.php|[ps](?:16|24|32|40|48|50|60|64|75|80|100)x(?:16|24|32|40|48|50|60|64|75|80|100)|_nc_cat=1&.*cp0|safe_image\.php)",
+    r"(emoji\.php|static\.xx\.fbcdn\.net|/rsrc\.php|[ps](?:16|24|32|40|48|50|60|64|75|80|100)x(?:16|24|32|40|48|50|60|64|75|80|100)|_nc_cat=1&.*cp0|safe_image\.php|t39\.30808-1|t1\.30497-1|/p(?:50|60|100|160)x(?:50|60|100|160)/|/s(?:100|160)x(?:100|160)/)",
     re.IGNORECASE,
 )
 
@@ -130,9 +151,169 @@ def _resolution_score(url: str) -> int:
     return score
 
 
+_FB_SCRIPT_JSON_RE = re.compile(
+    r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
+    re.DOTALL | re.IGNORECASE,
+)
+_FB_SKIP_JSON_KEYS = frozenset(
+    {
+        "comments",
+        "display_comments",
+        "comment_list_renderer",
+        "feedback",
+        "feedback_context",
+        "related_stories",
+        "suggested_stories",
+        "actors",
+        "actor",
+        "author",
+        "owner",
+        "profile_picture",
+        "profile_photo",
+        "cover_photo",
+        "secondary_actors",
+        "top_reactions",
+        "ufi_renderer",
+    }
+)
+
+
+def _extract_uris_from_attachment_node(node: Any, out: list[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _extract_uris_from_attachment_node(item, out)
+        return
+    if not isinstance(node, dict):
+        return
+    for key in ("viewer_image", "full_width_image", "photo_image", "image"):
+        img_obj = node.get(key)
+        if isinstance(img_obj, dict):
+            uri = str(img_obj.get("uri") or img_obj.get("url") or "").strip()
+            if uri:
+                w = img_obj.get("width")
+                h = img_obj.get("height")
+                if isinstance(w, (int, float)) and isinstance(h, (int, float)) and max(w, h) > 0 and max(w, h) < 240:
+                    pass
+                else:
+                    decoded = _decode_json_url(uri)
+                    if _is_candidate_fb_photo_url(decoded):
+                        out.append(decoded)
+    for k, v in node.items():
+        if k in _FB_SKIP_JSON_KEYS:
+            continue
+        if isinstance(v, (dict, list)):
+            _extract_uris_from_attachment_node(v, out)
+
+
+def _find_story_texts(node: Any, texts: list[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _find_story_texts(item, texts)
+        return
+    if not isinstance(node, dict):
+        return
+    msg = node.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("text"), str):
+        cleaned = msg["text"].strip()
+        if len(cleaned) >= 20:
+            texts.append(cleaned)
+    for k, v in node.items():
+        if k in _FB_SKIP_JSON_KEYS:
+            continue
+        if isinstance(v, (dict, list)):
+            _find_story_texts(v, texts)
+
+
+def _walk_fb_story_groups(node: Any, groups: list[tuple[list[str], str]]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _walk_fb_story_groups(item, groups)
+        return
+    if not isinstance(node, dict):
+        return
+
+    # Identify a primary story / post content node
+    story_obj = None
+    if isinstance(node.get("story"), dict) and ("attachments" in node["story"] or "message" in node["story"]):
+        story_obj = node["story"]
+    elif "attachments" in node or "all_subattachments" in node or "subattachments" in node:
+        story_obj = node
+
+    if story_obj is not None:
+        photos: list[str] = []
+        for att_key in ("all_subattachments", "subattachments", "attachments"):
+            if att_key in story_obj:
+                _extract_uris_from_attachment_node(story_obj[att_key], photos)
+        if not photos and "media" in story_obj:
+            _extract_uris_from_attachment_node(story_obj["media"], photos)
+        texts: list[str] = []
+        _find_story_texts(node, texts)
+        best_text = max(texts, key=len) if texts else ""
+        if photos or best_text:
+            groups.append((photos, best_text))
+            if photos:
+                return
+
+    for k, v in node.items():
+        if k in _FB_SKIP_JSON_KEYS:
+            continue
+        if isinstance(v, (dict, list)):
+            _walk_fb_story_groups(v, groups)
+
+
+def extract_scoped_fb_post_data(html_text: str) -> dict[str, Any]:
+    """Extract photos and full post text strictly scoped to the primary target Facebook post."""
+    if not html_text:
+        return {"photo_urls": [], "full_text": "", "scoped": False}
+
+    groups: list[tuple[list[str], str]] = []
+    for match in _FB_SCRIPT_JSON_RE.finditer(html_text):
+        raw = (match.group(1) or "").strip()
+        if not raw or ("attachments" not in raw and "all_subattachments" not in raw and "message" not in raw):
+            continue
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            continue
+        _walk_fb_story_groups(parsed, groups)
+
+    best_photos: list[str] = []
+    best_text = ""
+    for photos, txt in groups:
+        if photos and not best_photos:
+            best_photos = photos
+        if len(txt) > len(best_text):
+            best_text = txt
+
+    if not best_photos and not best_text:
+        return {"photo_urls": [], "full_text": "", "scoped": False}
+
+    best_by_key: dict[str, str] = {}
+    ordered_keys: list[str] = []
+    for cand in best_photos:
+        k = _photo_dedupe_key(cand)
+        if k not in best_by_key:
+            best_by_key[k] = cand
+            ordered_keys.append(k)
+        elif _resolution_score(cand) > _resolution_score(best_by_key[k]):
+            best_by_key[k] = cand
+
+    return {
+        "photo_urls": [best_by_key[k] for k in ordered_keys],
+        "full_text": best_text,
+        "scoped": bool(ordered_keys),
+    }
+
+
 def extract_photo_urls_from_html(html_text: str) -> list[str]:
     if not html_text:
         return []
+    from bs4 import BeautifulSoup
+
+    scoped = extract_scoped_fb_post_data(html_text)
+    if scoped["photo_urls"]:
+        return list(scoped["photo_urls"])
+
     raw_candidates: list[str] = []
     for pattern in _JSON_IMAGE_PATTERNS:
         for match in pattern.finditer(html_text):
@@ -165,15 +346,11 @@ def extract_photo_urls_from_html(html_text: str) -> list[str]:
     return [best_by_key[k] for k in ordered_keys]
 
 
-def _build_http_session(cookies_file: str = "") -> requests.Session:
+def _build_http_session(cookies_file: str = "") -> Any:
+    import requests
+
     session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": _USER_AGENT,
-            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        }
-    )
+    session.headers.update(FB_NAV_HEADERS)
     if cookies_file and os.path.isfile(cookies_file):
         jar = MozillaCookieJar(cookies_file)
         try:
@@ -208,7 +385,7 @@ def download_direct_image(
     base_name: Optional[str] = None,
 ) -> list[str]:
     session = _build_http_session(cookies_file)
-    resp = session.get(url, timeout=30, stream=True)
+    resp = session.get(url, headers=FB_MEDIA_HEADERS, timeout=30, stream=True)
     resp.raise_for_status()
 
     ext = _infer_image_extension(url, resp.headers.get("Content-Type", ""))
@@ -229,6 +406,8 @@ def download_facebook_photos(
     cookies_file: str = "",
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> tuple[str, list[str]]:
+    from bs4 import BeautifulSoup
+
     session = _build_http_session(cookies_file)
     if progress_cb:
         progress_cb("Đang quét ảnh từ bài viết...")
@@ -278,9 +457,7 @@ def build_ytdlp_cli_args(quality: str, output_dir: str, cookies_file: str = "") 
 
     q = (quality or "best").lower()
     args = [
-        get_python_exe(windowless=False),
-        "-m",
-        "yt_dlp",
+        *build_internal_cmd("ytdlp"),
         "--newline",
         "--windows-filenames",
         "--user-agent",

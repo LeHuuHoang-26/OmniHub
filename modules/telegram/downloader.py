@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Literal
 
 import aiofiles
-from telethon.errors import FileReferenceExpiredError, FloodWaitError
 
 from core.resource_manager import resource_manager
 from .config import load_config
@@ -442,6 +441,8 @@ class DownloadManager:
                         self._broadcast("update", {"item": item.to_public_dict()})
                         return
 
+                from telethon.errors import FileReferenceExpiredError, FloodWaitError
+
                 retries = 0
                 while True:
                     last_emit = time.monotonic()
@@ -550,6 +551,8 @@ class DownloadManager:
 
             item.downloaded_bytes = resume_offset
             self._broadcast("update", {"item": item.to_public_dict()})
+
+            from telethon.errors import FileReferenceExpiredError, FloodWaitError
 
             retries = 0
             while True:

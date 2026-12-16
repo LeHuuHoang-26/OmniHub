@@ -166,6 +166,10 @@ class ResourceManager:
 
         self._watchdog_task: asyncio.Task[None] | None = None
         self._last_cache_prune = 0.0
+        self._bin_cache: dict[str, bool] = {}
+        self._bin_cache_ts = 0.0
+        self._storage_cache: tuple[int, int] = (0, 0)
+        self._storage_cache_ts = 0.0
 
     def bind(
         self,
@@ -265,7 +269,9 @@ class ResourceManager:
     def prune_cache_now(self) -> dict[str, int | float]:
         max_bytes = self.config.thumb_cache_max_mb * 1024 * 1024
         dirs = [TG_DATA_DIR / "thumbs", TG_DATA_DIR / "previews", DATA_DIR / "fb_thumbs"]
-        return prune_directory_lru(dirs, max_bytes)
+        res = prune_directory_lru(dirs, max_bytes)
+        self._storage_cache_ts = 0.0
+        return res
 
     async def release_memory_now(self) -> dict[str, Any]:
         before_mb = get_process_ram_mb(os.getpid())
@@ -292,6 +298,7 @@ class ResourceManager:
 
         gc.collect()
         trim_working_set()
+        self._storage_cache_ts = 0.0
         after_mb = get_process_ram_mb(os.getpid())
         return {
             "ok": True,
@@ -328,17 +335,31 @@ class ResourceManager:
         tg_active_jobs = int(self.tg_downloader.active_job_count()) if self.tg_downloader else 0
         fb_active_jobs = int(self.fb_manager.active_job_count()) if self.fb_manager else 0
 
-        tg_cache_bytes = get_dir_size_bytes(TG_DATA_DIR / "thumbs") + get_dir_size_bytes(TG_DATA_DIR / "previews")
-        lumi_data_bytes = get_dir_size_bytes(LUMI_DATA_DIR)
+        now = time.monotonic()
+        if not self._bin_cache or (now - self._bin_cache_ts) >= 30.0:
+            self._bin_cache = {
+                "ffmpeg": bool(find_ffmpeg()),
+                "deno": bool(find_deno()),
+                "llama_server": bool(find_llama_server()),
+            }
+            self._bin_cache_ts = now
+
+        if self._storage_cache_ts == 0.0 or (now - self._storage_cache_ts) >= 30.0:
+            tg_bytes = get_dir_size_bytes(TG_DATA_DIR / "thumbs") + get_dir_size_bytes(TG_DATA_DIR / "previews")
+            lumi_bytes = get_dir_size_bytes(LUMI_DATA_DIR)
+            self._storage_cache = (tg_bytes, lumi_bytes)
+            self._storage_cache_ts = now
+
+        tg_cache_bytes, lumi_data_bytes = self._storage_cache
 
         payload: dict[str, Any] = {
             "daemon": {
                 "pid": daemon_pid,
                 "ram_mb": daemon_ram,
                 "job_object_active": get_job_object().active,
-                "ffmpeg": bool(find_ffmpeg()),
-                "deno": bool(find_deno()),
-                "llama_server": bool(find_llama_server()),
+                "ffmpeg": self._bin_cache["ffmpeg"],
+                "deno": self._bin_cache["deno"],
+                "llama_server": self._bin_cache["llama_server"],
             },
             "ui": ui_status,
             "ocr": ocr_status,

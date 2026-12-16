@@ -1,0 +1,76 @@
+:root {
+  color-scheme: light;
+  --omni-bg: #FAF6F0;
+  --omni-surface: #FFFDFA;
+  --omni-surface-2: #F3ECE2;
+  --omni-surface-hover: #EDE3D5;
+  --omni-border: #EAE0D2;
+  --omni-border-strong: #DCCEB9;
+  --omni-text: #3A322C;
+  --omni-muted: #84786D;
+  --omni-accent: #E07A5F;
+  --omni-accent-hover: #CE674C;
+  --omni-accent-shell: #E07A5F;
+  --omni-accent-hover-shell: #CE674C;
+  --omni-accent-soft: #FBE9E1;
+  --omni-accent-tint: rgba(224, 122, 95, 0.14);
+  --omni-accent-border: rgba(224, 122, 95, 0.35);
+  --omni-ok: #5D9B7E;
+  --omni-ok-bg: rgba(93, 155, 126, 0.14);
+  --omni-warn: #D99B26;
+  --omni-warn-bg: rgba(217, 155, 38, 0.16);
+  --omni-danger: #D15353;
+  --omni-danger-bg: rgba(209, 83, 83, 0.11);
+  --omni-shadow-sm: 0 2px 10px rgba(74, 58, 42, 0.05);
+  --omni-shadow-md: 0 14px 36px rgba(74, 58, 42, 0.11);
+  --omni-log-bg: #F6EFE5;
+  --omni-log-text: #3A322C;
+  --omni-font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --omni-bg: #1B1816;
+  --omni-surface: #25211E;
+  --omni-surface-2: #2F2A26;
+  --omni-surface-hover: #38322D;
+  --omni-border: #3B342F;
+  --omni-border-strong: #4F463F;
+  --omni-text: #F4ECE2;
+  --omni-muted: #A99E93;
+  --omni-accent: #EB8E75;
+  --omni-accent-hover: #F2A089;
+  --omni-accent-shell: #DF765A;
+  --omni-accent-hover-shell: #EA886E;
+  --omni-accent-soft: rgba(235, 142, 117, 0.16);
+  --omni-accent-tint: rgba(235, 142, 117, 0.16);
+  --omni-accent-border: rgba(235, 142, 117, 0.42);
+  --omni-ok: #79C2A2;
+  --omni-ok-bg: rgba(121, 194, 162, 0.15);
+  --omni-warn: #DFA85A;
+  --omni-warn-bg: rgba(223, 168, 90, 0.16);
+  --omni-danger: #F28B82;
+  --omni-danger-bg: rgba(242, 139, 130, 0.15);
+  --omni-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.25);
+  --omni-shadow-md: 0 16px 40px rgba(0, 0, 0, 0.48);
+  --omni-log-bg: #151210;
+  --omni-log-text: #E6DCD0;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--omni-border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--omni-muted);
+}

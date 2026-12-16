@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Any
 
-from .paths import PROJECT_ROOT, get_python_exe
+from .paths import PROJECT_ROOT, build_internal_cmd
 from .win_job import SUBPROCESS_FLAGS, assign_pid_to_job, get_process_ram_mb
 
 logger = logging.getLogger(__name__)
@@ -56,9 +56,7 @@ class OCRWorkerManager:
             kwargs["creationflags"] = SUBPROCESS_FLAGS
 
         proc = await asyncio.create_subprocess_exec(
-            get_python_exe(windowless=False),
-            "-m",
-            "workers.ocr_worker",
+            *build_internal_cmd("ocr"),
             cwd=str(PROJECT_ROOT),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,

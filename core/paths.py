@@ -7,15 +7,25 @@ import shutil
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)).resolve()
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
+PROJECT_ROOT = (
+    Path(sys.executable).resolve().parent
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
 DATA_DIR = Path(os.environ.get("OMNIHUB_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
 TG_DATA_DIR = DATA_DIR / "telegram"
 LUMI_DATA_DIR = DATA_DIR / "lumiscan"
 WEBVIEW_STORAGE_DIR = DATA_DIR / "webview"
 BIN_DIR = PROJECT_ROOT / "bin"
 MODELS_DIR = PROJECT_ROOT / "models"
-ASSETS_DIR = PROJECT_ROOT / "assets"
-WEB_DIR = PROJECT_ROOT / "web"
+ASSETS_DIR = BUNDLE_ROOT / "assets"
+WEB_DIR = BUNDLE_ROOT / "web"
 LOG_PATH = DATA_DIR / "omnihub.log"
 HUB_CONFIG_PATH = DATA_DIR / "hub_config.json"
 
@@ -37,7 +47,9 @@ def ensure_base_dirs() -> None:
 
 
 def get_python_exe(windowless: bool = False) -> str:
-    """Return the unified .venv python.exe or pythonw.exe path."""
+    """Return the unified .venv python.exe or pythonw.exe path (or current executable when frozen)."""
+    if IS_FROZEN:
+        return sys.executable
     scripts_dir = PROJECT_ROOT / ".venv" / "Scripts"
     target = scripts_dir / ("pythonw.exe" if windowless else "python.exe")
     if target.is_file():
@@ -46,6 +58,24 @@ def get_python_exe(windowless: bool = False) -> str:
     if fallback.is_file():
         return str(fallback)
     return sys.executable
+
+
+def build_internal_cmd(mode: str, *extra_args: str, windowless: bool = False) -> list[str]:
+    """Build subprocess argv for internal workers/tools in both dev (.venv) and frozen (.exe) modes."""
+    clean = (mode or "").strip().lower()
+    if IS_FROZEN:
+        return [sys.executable, f"--internal-{clean}", *extra_args]
+    if clean == "ui":
+        return [get_python_exe(windowless=True), str(PROJECT_ROOT / "ui_window.py"), *extra_args]
+    if clean == "ocr":
+        return [get_python_exe(windowless=False), "-m", "workers.ocr_worker", *extra_args]
+    if clean == "snip":
+        return [get_python_exe(windowless=False), "-m", "workers.snip_tool", *extra_args]
+    if clean == "ytdlp":
+        return [get_python_exe(windowless=False), "-m", "yt_dlp", *extra_args]
+    if clean == "pick-folder":
+        return [get_python_exe(windowless=False), str(PROJECT_ROOT / "omnihub.py"), "--internal-pick-folder", *extra_args]
+    return [get_python_exe(windowless=windowless), *extra_args]
 
 
 def find_ffmpeg() -> str | None:

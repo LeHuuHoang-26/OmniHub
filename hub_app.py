@@ -5,25 +5,29 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from core.paths import LOG_PATH, WEB_DIR, ensure_base_dirs
+from core.paths import BUNDLE_ROOT, DATA_DIR, LOG_PATH, WEB_DIR, ensure_base_dirs
 from core.resource_manager import resource_manager
-from core.win_job import get_job_object
+from core.win_job import get_job_object, parse_hotkey_spec
 from modules.bot.manager import bot_manager
 from modules.bot.router import router as bot_router
 from modules.companion.controller import companion_controller
+from modules.companion.extensions_manager import extension_manager
 from modules.companion.router import router as companion_router
 from modules.facebook.downloader import fb_manager
 from modules.facebook.preview import fb_preview_service
 from modules.facebook.router import router as facebook_router
+from modules.lnkscan.router import lnkscan_manager, lnkscan_service, router as lnkscan_router
 from modules.lumiscan.router import lumiscan_service, ocr_manager, router as lumiscan_router
 from modules.telegram.router import download_manager, router as telegram_router, tg_service
 from workers.ai_worker import AIWorkerManager
@@ -43,16 +47,55 @@ resource_manager.bind(
 
 _ui_show_callback: Callable[[str | None], bool] | None = None
 _ui_register_callback: Callable[[int, int], None] | None = None
+_ui_overlay_callback: Callable[[dict[str, Any]], bool] | None = None
+_ui_hotkey_callback: Callable[[str], bool] | None = None
 _pending_tab: str | None = None
+
+BOT_OVERLAY_CONFIG_PATH = DATA_DIR / "bot_overlay.json"
+
+
+def load_bot_overlay_config() -> dict[str, str]:
+    cfg = {"bg_mode": "mini", "hotkey": "alt+m"}
+    try:
+        if BOT_OVERLAY_CONFIG_PATH.is_file():
+            raw = json.loads(BOT_OVERLAY_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("bg_mode") in ("mini", "audio"):
+                    cfg["bg_mode"] = str(raw["bg_mode"])
+                if isinstance(raw.get("hotkey"), str) and parse_hotkey_spec(raw["hotkey"]):
+                    cfg["hotkey"] = raw["hotkey"].strip().lower()
+    except Exception:
+        pass
+    return cfg
+
+
+def save_bot_overlay_config(updates: dict[str, Any]) -> dict[str, str]:
+    cfg = load_bot_overlay_config()
+    if updates.get("bg_mode") in ("mini", "audio"):
+        cfg["bg_mode"] = str(updates["bg_mode"])
+    if isinstance(updates.get("hotkey"), str) and updates["hotkey"].strip():
+        clean_hk = updates["hotkey"].strip().lower()
+        if not parse_hotkey_spec(clean_hk):
+            raise ValueError(f"Phím tắt không hợp lệ: {updates['hotkey']} (ví dụ: alt+m, ctrl+alt+m)")
+        cfg["hotkey"] = clean_hk
+    BOT_OVERLAY_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BOT_OVERLAY_CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, BOT_OVERLAY_CONFIG_PATH)
+    return cfg
 
 
 def set_ui_callbacks(
     show_cb: Callable[[str | None], bool] | None,
     register_cb: Callable[[int, int], None] | None,
+    overlay_cb: Callable[[dict[str, Any]], bool] | None = None,
+    hotkey_cb: Callable[[str], bool] | None = None,
 ) -> None:
-    global _ui_show_callback, _ui_register_callback
+    global _ui_show_callback, _ui_register_callback, _ui_overlay_callback, _ui_hotkey_callback
     _ui_show_callback = show_cb
     _ui_register_callback = register_cb
+    _ui_overlay_callback = overlay_cb
+    _ui_hotkey_callback = hotkey_cb
 
 
 @asynccontextmanager
@@ -62,16 +105,36 @@ async def lifespan(_app: FastAPI):
     await download_manager.start()
     if resource_manager.config.companion_enabled:
         await companion_controller.start()
-    await bot_manager.start_autostart_bots()
     resource_manager.start_watchdog()
+
+    async def _start_background_autostarts() -> None:
+        try:
+            await bot_manager.start_autostart_bots()
+        except Exception as exc:
+            logger.warning("Background bot autostart error: %s", exc)
+        try:
+            await extension_manager.start_autostart_companions()
+        except Exception as exc:
+            logger.warning("Background extension companion autostart error: %s", exc)
+
+    autostart_task = asyncio.create_task(_start_background_autostarts(), name="omnihub-autostart")
     try:
         yield
     finally:
+        if not autostart_task.done():
+            autostart_task.cancel()
+            try:
+                await autostart_task
+            except asyncio.CancelledError:
+                pass
         await resource_manager.stop_watchdog()
         await bot_manager.stop_all()
+        await extension_manager.stop_all_custom_companions()
         await companion_controller.stop()
         await fb_manager.stop_all()
         await fb_preview_service.close()
+        await lnkscan_manager.stop_all()
+        await lnkscan_service.close()
         await ocr_manager.unload()
         await ai_manager.unload()
         await download_manager.stop()
@@ -86,9 +149,13 @@ app = FastAPI(title="OmniHub", lifespan=lifespan)
 async def no_cache_ui_middleware(request: Request, call_next):
     response = await call_next(request)
     p = request.url.path
-    if p == "/" or p.startswith("/static/") or p.startswith("/modules/"):
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
+    if p == "/" or p in ("/modules/lumiscan/", "/modules/telegram/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    elif p.startswith("/static/") or p.startswith("/modules/"):
+        if request.query_params.get("v"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 
@@ -97,18 +164,19 @@ WEB_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="hub_static")
 app.mount(
     "/modules/telegram/static",
-    StaticFiles(directory=str(Path(__file__).resolve().parent / "modules" / "telegram" / "static")),
+    StaticFiles(directory=str(BUNDLE_ROOT / "modules" / "telegram" / "static")),
     name="tg_static",
 )
 app.mount(
     "/modules/lumiscan/static",
-    StaticFiles(directory=str(Path(__file__).resolve().parent / "modules" / "lumiscan" / "static")),
+    StaticFiles(directory=str(BUNDLE_ROOT / "modules" / "lumiscan" / "static")),
     name="lumi_static",
 )
 
 # Domain routers
 app.include_router(telegram_router)
 app.include_router(facebook_router)
+app.include_router(lnkscan_router)
 app.include_router(lumiscan_router)
 app.include_router(companion_router)
 app.include_router(bot_router)
@@ -124,6 +192,13 @@ class WindowShowPayload(BaseModel):
 class UIRegisterPayload(BaseModel):
     pid: int
     hwnd: int = 0
+
+
+class BotOverlayPayload(BaseModel):
+    action: str = "set_config"
+    bot_id: str | None = None
+    bg_mode: str | None = None
+    hotkey: str | None = None
 
 
 class HubConfigPayload(BaseModel):
@@ -152,15 +227,20 @@ class AiAskPayload(BaseModel):
 
 
 @app.get("/", include_in_schema=False)
-async def serve_hub_shell() -> FileResponse:
-    return FileResponse(str(WEB_DIR / "index.html"))
+async def serve_hub_shell() -> HTMLResponse:
+    try:
+        saved_theme = lumiscan_service._storage.load_settings().get("theme")
+    except Exception:
+        saved_theme = "light"
+    theme = "dark" if saved_theme == "dark" else "light"
+    html_text = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    html_text = html_text.replace('data-theme="light"', f'data-theme="{theme}" data-theme-server="1"', 1)
+    return HTMLResponse(html_text)
 
 
 @app.get("/api/hub/status")
 async def hub_status(gpu: bool = False) -> dict[str, Any]:
-    if gpu:
-        return await asyncio.to_thread(resource_manager.get_telemetry, True)
-    return resource_manager.get_telemetry(include_gpu=False)
+    return await asyncio.to_thread(resource_manager.get_telemetry, gpu)
 
 
 @app.get("/api/hub/config")
@@ -182,6 +262,9 @@ async def hub_update_config(payload: HubConfigPayload) -> dict[str, Any]:
 
 @app.post("/api/hub/release-ram")
 async def hub_release_ram() -> dict[str, Any]:
+    from modules.lnkscan.scanner import lnkscan_service
+
+    lnkscan_service.clear_media_cache()
     return await resource_manager.release_memory_now()
 
 
@@ -221,6 +304,66 @@ async def hub_register_ui(payload: UIRegisterPayload) -> dict[str, Any]:
     if _ui_register_callback is not None:
         _ui_register_callback(payload.pid, payload.hwnd)
     return {"ok": True}
+
+
+@app.get("/api/hub/bot-overlay/config")
+async def hub_get_bot_overlay_config() -> dict[str, Any]:
+    cfg = load_bot_overlay_config()
+    return {
+        "bg_mode": cfg["bg_mode"],
+        "hotkey": cfg["hotkey"],
+        "active_ui_bot": bot_manager.get_active_ui_bot(),
+    }
+
+
+@app.post("/api/hub/bot-overlay")
+async def hub_bot_overlay(payload: BotOverlayPayload) -> dict[str, Any]:
+    try:
+        prev = load_bot_overlay_config()
+        updates = {}
+        if payload.bg_mode is not None:
+            updates["bg_mode"] = payload.bg_mode
+        if payload.hotkey is not None:
+            updates["hotkey"] = payload.hotkey
+        cfg = save_bot_overlay_config(updates) if updates else prev
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if updates.get("hotkey") and cfg["hotkey"] != prev["hotkey"] and _ui_hotkey_callback is not None:
+        _ui_hotkey_callback(cfg["hotkey"])
+
+    active_bot = bot_manager.get_active_ui_bot(payload.bot_id)
+    ui = (active_bot or {}).get("ui") or {}
+    act = (payload.action or "set_config").strip().lower()
+
+    dispatched = False
+    if _ui_overlay_callback is not None:
+        if act in ("show_mini", "toggle_mini"):
+            if not ui.get("mini_url"):
+                raise HTTPException(status_code=400, detail="Không có bot nào đang chạy hỗ trợ Mini-Player.")
+            dispatched = _ui_overlay_callback(
+                {"cmd": act, "url": ui["mini_url"], "bg_mode": cfg["bg_mode"]}
+            )
+        elif act == "hide_mini":
+            dispatched = _ui_overlay_callback({"cmd": "hide_mini"})
+        elif act in ("show_chat", "toggle_chat"):
+            if not ui.get("chat_url"):
+                raise HTTPException(status_code=400, detail="Không có bot nào đang chạy hỗ trợ Quick Chat.")
+            dispatched = _ui_overlay_callback({"cmd": act, "url": ui["chat_url"]})
+        elif act == "hide_chat":
+            dispatched = _ui_overlay_callback({"cmd": "hide_chat"})
+        else:
+            dispatched = _ui_overlay_callback(
+                {"cmd": "set_bg_mode", "bg_mode": cfg["bg_mode"], "mini_url": ui.get("mini_url", "")}
+            )
+
+    return {
+        "ok": True,
+        "bg_mode": cfg["bg_mode"],
+        "hotkey": cfg["hotkey"],
+        "dispatched": dispatched,
+        "active_ui_bot": active_bot,
+    }
 
 
 @app.get("/api/hub/logs")

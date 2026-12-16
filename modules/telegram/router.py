@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from core.paths import BUNDLE_ROOT
 from core.win_job import SUBPROCESS_FLAGS, assign_pid_to_job
 from .config import get_preset_download_dirs, load_config, save_config
 from .downloader import DownloadManager
@@ -21,7 +22,7 @@ from .link_parser import parse_range_header
 from .telegram_service import TelegramService
 from .video_converter import find_ffmpeg
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = BUNDLE_ROOT / "modules" / "telegram" / "static"
 logger = logging.getLogger(__name__)
 
 tg_service = TelegramService()

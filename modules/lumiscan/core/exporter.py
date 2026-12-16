@@ -7,7 +7,7 @@ import json
 import uuid
 from typing import Any
 
-from modules.lumiscan.core.models import CourseItem, DAY_LABELS, DEFAULT_PERIOD_SLOTS, ScheduleProfile
+from modules.lumiscan.core.models import CourseItem, DEFAULT_PERIOD_SLOTS, ScheduleProfile
 from modules.lumiscan.core.schedule_parser import format_sessions, format_weeks
 
 

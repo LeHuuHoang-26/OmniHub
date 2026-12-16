@@ -5,10 +5,26 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import sys
 import tempfile
+import time
 import tkinter as tk
+from pathlib import Path
 from PIL import ImageEnhance, ImageGrab, ImageTk
+
+
+def _cleanup_old_snips(max_age_sec: float = 3600.0) -> None:
+    """Remove stale temporary snip screenshots older than max_age_sec to avoid %TEMP% clutter."""
+    tmp_dir = Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age_sec
+    try:
+        for p in tmp_dir.glob("omnihub_snip_*.png"):
+            try:
+                if p.is_file() and p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _enable_dpi_awareness() -> None:
@@ -105,6 +121,7 @@ def main() -> int:
         if (x1 - x0) < 10 or (y1 - y0) < 10:
             return
         cropped = full_img.crop((x0, y0, x1, y1))
+        _cleanup_old_snips()
         fd, out_path = tempfile.mkstemp(prefix="omnihub_snip_", suffix=".png")
         os.close(fd)
         cropped.save(out_path, format="PNG")

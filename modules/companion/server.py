@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import importlib.metadata
 import json
 import mimetypes
 import os
@@ -17,13 +18,12 @@ from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
-from PIL import Image, ImageSequence
 
 from core.paths import (
     DATA_DIR,
+    build_internal_cmd,
     find_deno as _core_find_deno,
     find_ffmpeg as _core_find_ffmpeg,
-    get_python_exe,
 )
 from core.win_job import SUBPROCESS_FLAGS, assign_pid_to_job
 
@@ -61,11 +61,15 @@ def find_ffmpeg() -> Optional[str]:
 
 def find_ytdlp_version() -> Optional[str]:
     try:
+        return importlib.metadata.version("yt-dlp")
+    except Exception:
+        pass
+    try:
         kwargs: dict[str, Any] = {}
         if SUBPROCESS_FLAGS:
             kwargs["creationflags"] = SUBPROCESS_FLAGS
         proc = subprocess.run(
-            [get_python_exe(False), "-m", "yt_dlp", "--version"],
+            build_internal_cmd("ytdlp", "--version"),
             capture_output=True,
             text=True,
             timeout=10,
@@ -593,9 +597,7 @@ async def download_with_ytdlp(
 
     out_template = str(tmp_dir / "%(title).80B [%(id)s].%(ext)s")
     cmd = [
-        get_python_exe(False),
-        "-m",
-        "yt_dlp",
+        *build_internal_cmd("ytdlp"),
         "--no-playlist",
         "--newline",
         "--no-warnings",
@@ -689,6 +691,8 @@ async def download_with_ytdlp(
 
 
 def convert_image_pillow(src_path: Path, dest_path: Path, target_fmt: str, quality: float) -> None:
+    from PIL import Image
+
     q_int = max(50, min(100, int(round((quality or 0.92) * 100))))
     with Image.open(src_path) as im:
         if target_fmt == "jpg":
@@ -709,6 +713,8 @@ def convert_image_pillow(src_path: Path, dest_path: Path, target_fmt: str, quali
 
 
 def extract_frames_zip_pillow(src_path: Path, dest_path: Path) -> int:
+    from PIL import Image, ImageSequence
+
     count = 0
     with Image.open(src_path) as im:
         with zipfile.ZipFile(dest_path, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -953,9 +959,7 @@ async def handle_probe(request: web.Request) -> web.Response:
     if SUBPROCESS_FLAGS:
         kwargs["creationflags"] = SUBPROCESS_FLAGS
     proc = await asyncio.create_subprocess_exec(
-        get_python_exe(False),
-        "-m",
-        "yt_dlp",
+        *build_internal_cmd("ytdlp"),
         "--dump-single-json",
         "--no-playlist",
         "--skip-download",
@@ -1100,25 +1104,11 @@ async def handle_set_output_dir(request: web.Request) -> web.Response:
 
 async def handle_pick_folder(request: web.Request) -> web.Response:
     state: CompanionState = request.app["state"]
-    picker_code = (
-        "import sys, tkinter as tk\n"
-        "from tkinter import filedialog\n"
-        "root = tk.Tk()\n"
-        "root.withdraw()\n"
-        "root.attributes('-topmost', True)\n"
-        "init_dir = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-        "picked = filedialog.askdirectory(initialdir=init_dir, title='Chọn thư mục lưu OmniMedia Saver')\n"
-        "print(picked or '')\n"
-        "root.destroy()\n"
-    )
     kwargs: dict[str, Any] = {}
     if SUBPROCESS_FLAGS:
         kwargs["creationflags"] = SUBPROCESS_FLAGS
     proc = await asyncio.create_subprocess_exec(
-        get_python_exe(False),
-        "-c",
-        picker_code,
-        str(state.output_root),
+        *build_internal_cmd("pick-folder", str(state.output_root)),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **kwargs,

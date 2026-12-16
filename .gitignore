@@ -1,31 +1,108 @@
-# User data, sessions, credentials, caches & logs (NEVER commit)
+# ==========================================================
+# OmniHub — Track ONLY UI & Core Processing Logic
+# Exclude extensions, user bots, runtime data, and private files
+# ==========================================================
+
+# --- Extensions (unpacked folders, vaults, packaged bundles) ---
+/extension/
+/extensions/
+*.crx
+*.xpi
+*.zip
+
+# --- User Bots (keep OmniHub's modules/bot/ runner, exclude actual bots & bot configs) ---
+/bot/
+/bots/
+/*_bot/
+/PerS_*/
+bots_config.json
+bot_config*.json
+bot_logs/
+
+# --- Runtime Data, Caches, Downloads, Exports & Logs ---
 data/
+logs/
+cache/
+tmp/
+temp/
+downloads/
+exports/
+backups/
+output/
+release/
+qa_*/
+yt_profile_*/
+lnkscan_profile*/
+*.log
+*.log.*
+*.tmp
+*.bak
+*.swp
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# --- Private Credentials, Sessions, Cookies & Personal Overrides ---
+.env
+.env.*
+!.env.example
 *.session
 *.session-journal
 cookies.txt
 *.cookies.txt
-*.log
-*.tmp
+*cookies*.json
+yt_auth.json
+audio_fx.json
+*secret*.json
+*secrets*.json
+*credentials*.json
+*token*.json
+tokens.txt
+*.secret
+*.key
+*.pem
+*.p12
+*.pfx
+*.local.*
+local_config.*
+/private/
+/personal/
+/notes/
 
-# Heavy portable binaries & AI/OCR models
+# --- Heavy Portable Binaries, Shortcuts & AI/OCR Models ---
 bin/
 models/
 *.gguf
 *.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
 *.exe
 *.dll
+*.msi
+*.lnk
 
-# Python virtual environments & caches
+# --- Python Virtual Environments, Build & Test Caches ---
 .venv/
 venv/
 env/
+ENV/
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+/*.spec
 
-# IDE & OS artifacts
+# --- IDE & OS Artifacts ---
 .vscode/
 .idea/
 .DS_Store

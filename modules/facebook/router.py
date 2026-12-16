@@ -53,6 +53,7 @@ async def fb_preview_media(
     token: str = Query(...),
     kind: str = Query("thumb", pattern="^(thumb|photo|video)$"),
     idx: int = Query(0, ge=0),
+    q: str = Query("sd", pattern="^(sd|hd)$"),
 ):
     if not fb_preview_service.get_token_entry(token):
         raise HTTPException(status_code=404, detail="Bản xem trước đã hết hạn hoặc không hợp lệ.")
@@ -69,7 +70,7 @@ async def fb_preview_media(
         )
 
     range_header = request.headers.get("range")
-    upstream = await fb_preview_service.open_video_stream(token, range_header=range_header)
+    upstream = await fb_preview_service.open_video_stream(token, range_header=range_header, quality=q)
     if upstream is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy luồng video xem trước.")
 

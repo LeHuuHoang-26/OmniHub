@@ -2711,6 +2711,78 @@ class TestOmniHub(unittest.TestCase):
                 self.assertTrue((writable_data / "lumiscan").is_dir())
                 self.assertTrue((writable_data / "webview").is_dir())
 
+    def test_27_uninstaller_script_cleanup_and_safety(self) -> None:
+        import tempfile
+
+        uninst = ROOT / "packaging" / "uninstall.ps1"
+        bat = ROOT / "packaging" / "Uninstall_OmniHub.bat"
+        self.assertTrue(uninst.is_file())
+        self.assertTrue(bat.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="omnihub_uninst_test_") as td:
+            base = Path(td)
+
+            # 1. Safety guard: refuses to delete folder without OmniHub.exe
+            unsafe_dir = base / "random_folder"
+            unsafe_dir.mkdir()
+            (unsafe_dir / "keep.txt").write_text("safe", encoding="utf-8")
+            r_guard = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(uninst),
+                    "-Mode", "Full",
+                    "-InstallDir", str(unsafe_dir),
+                    "-LocalAppDataDir", str(base / "appdata_guard"),
+                    "-SkipProcessKill", "-SkipRegistry", "-NoSelfDelete", "-NoPause",
+                ],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_guard.returncode, 2)
+            self.assertTrue((unsafe_dir / "keep.txt").is_file())
+
+            # 2. KeepData mode: backs up portable data/ to LocalAppDataDir and removes app files
+            install_keep = base / "app_keep"
+            (install_keep / "data").mkdir(parents=True)
+            (install_keep / "OmniHub.exe").write_bytes(b"fake-exe")
+            (install_keep / "data" / "hub_config.json").write_text('{"ok":true}', encoding="utf-8")
+            appdata_keep = base / "appdata_keep"
+            r_keep = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(uninst),
+                    "-Mode", "KeepData",
+                    "-InstallDir", str(install_keep),
+                    "-LocalAppDataDir", str(appdata_keep),
+                    "-SkipProcessKill", "-SkipRegistry", "-NoSelfDelete", "-NoPause",
+                ],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_keep.returncode, 0, r_keep.stdout + r_keep.stderr)
+            self.assertFalse((install_keep / "OmniHub.exe").exists())
+            self.assertTrue((appdata_keep / "data" / "hub_config.json").is_file())
+
+            # 3. Full mode: removes both app files and LocalAppDataDir
+            install_full = base / "app_full"
+            (install_full / "data").mkdir(parents=True)
+            (install_full / "OmniHub.exe").write_bytes(b"fake-exe")
+            appdata_full = base / "appdata_full"
+            (appdata_full / "data").mkdir(parents=True)
+            (appdata_full / "data" / "omnihub.log").write_text("log", encoding="utf-8")
+            r_full = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(uninst),
+                    "-Mode", "Full",
+                    "-InstallDir", str(install_full),
+                    "-LocalAppDataDir", str(appdata_full),
+                    "-SkipProcessKill", "-SkipRegistry", "-NoSelfDelete", "-NoPause",
+                ],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_full.returncode, 0, r_full.stdout + r_full.stderr)
+            self.assertFalse((install_full / "OmniHub.exe").exists())
+            self.assertFalse(appdata_full.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

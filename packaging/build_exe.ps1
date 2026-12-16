@@ -45,6 +45,10 @@ if (Test-Path $DenoSrc) {
     Copy-Item -Force $DenoSrc (Join-Path $DistDir "bin\deno.exe")
 }
 
+# Bundle clean Windows Uninstaller directly inside the portable folder
+Copy-Item -Force (Join-Path $PSScriptRoot "Uninstall_OmniHub.bat") (Join-Path $DistDir "Uninstall_OmniHub.bat")
+Copy-Item -Force (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $DistDir "uninstall.ps1")
+
 @"
 OmniHub Desktop (Windows Portable)
 ==================================
@@ -54,6 +58,8 @@ OmniHub Desktop (Windows Portable)
    - Thu muc data\ ngay canh OmniHub.exe (neu thu muc co quyen ghi - che do Portable), HOAC
    - %LOCALAPPDATA%\OmniHub\data (tu dong chuyen sang khi dat trong Program Files).
 4. Neu can AI Local (GGUF), chep file .gguf vao models\ (hoac %LOCALAPPDATA%\OmniHub\data\models) va llama-server.exe vao bin\.
+5. De go cai dat sach (dung app ngam, xoa Registry tu chay, xoa file tam & tuy chon giu/xoa du lieu):
+   Chay file Uninstall_OmniHub.bat ngay trong thu muc nay.
 "@ | Set-Content -Encoding UTF8 (Join-Path $DistDir "HUONG_DAN.txt")
 
 if (-not $SkipZip) {

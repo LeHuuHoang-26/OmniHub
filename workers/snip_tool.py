@@ -148,7 +148,7 @@ def main() -> int:
     except Exception:
         pass
 
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=True))
     return 0
 
 

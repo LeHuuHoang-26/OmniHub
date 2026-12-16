@@ -7,7 +7,13 @@ import os
 from pathlib import Path
 import sys
 
-# Preserve clean JSON-lines stdout channel before importing heavy libraries that may log to stdout
+# Preserve clean UTF-8 JSON-lines stdout channel before importing heavy libraries that may log to stdout
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 _PROTO_OUT = sys.stdout
 sys.stdout = sys.stderr
 
@@ -23,7 +29,9 @@ if str(_ROOT) not in sys.path:
 
 
 def _emit(payload: dict) -> None:
-    _PROTO_OUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    # ensure_ascii=True keeps the JSON-lines IPC 100% immune to Windows cp1252/charmap pipes
+    # while json.loads() on the receiver side restores exact Unicode/Vietnamese strings.
+    _PROTO_OUT.write(json.dumps(payload, ensure_ascii=True) + "\n")
     _PROTO_OUT.flush()
 
 

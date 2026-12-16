@@ -499,6 +499,13 @@ def _dispatch_internal(raw_args: list[str]) -> int | None:
         return None
     flag = raw_args[0]
     rest = raw_args[1:]
+    if flag.startswith("--internal-"):
+        for _stream in (sys.stdin, sys.stdout, sys.stderr):
+            try:
+                if _stream is not None and hasattr(_stream, "reconfigure"):
+                    _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if flag == "--internal-ui":
         import ui_window
 

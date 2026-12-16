@@ -44,10 +44,14 @@ _VIETOCR_VOCAB = (
 _VI_I2C: dict[int, str] = {i + 1: c for i, c in enumerate(_VIETOCR_VOCAB)}
 
 
-def _get_models_dir() -> str:
-    from core.paths import MODELS_DIR
+def _find_viet_onnx_path() -> str | None:
+    from core.paths import BUNDLE_ROOT, DATA_DIR, MODELS_DIR
 
-    return str(MODELS_DIR)
+    for base in (MODELS_DIR, BUNDLE_ROOT / "models", DATA_DIR / "models"):
+        candidate = base / "viesvtr_v7.onnx"
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def get_viet_recognizer() -> tuple[Any, str] | None:
@@ -57,8 +61,8 @@ def get_viet_recognizer() -> tuple[Any, str] | None:
         return _VIET_SESS
     with _VIET_LOCK:
         if not _VIET_CHECKED:
-            onnx_path = os.path.join(_get_models_dir(), "viesvtr_v7.onnx")
-            if os.path.isfile(onnx_path):
+            onnx_path = _find_viet_onnx_path()
+            if onnx_path and os.path.isfile(onnx_path):
                 try:
                     import onnxruntime as ort
 

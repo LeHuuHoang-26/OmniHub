@@ -18,7 +18,41 @@ PROJECT_ROOT = (
     if IS_FROZEN
     else Path(__file__).resolve().parent.parent
 )
-DATA_DIR = Path(os.environ.get("OMNIHUB_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
+def _is_dir_writable(path: Path) -> bool:
+    """Return True if `path` can be created and accepts new files under current user ACLs."""
+    probe = path / f".omni_write_probe_{os.getpid()}"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with open(probe, "wb") as handle:
+            handle.write(b"1")
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def _default_appdata_data_dir() -> Path:
+    """User-writable fallback data directory when app lives in a protected folder (e.g. Program Files)."""
+    local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+    base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+    return (base / "OmniHub" / "data").resolve()
+
+
+def _resolve_data_dir(project_root: Path) -> Path:
+    """Resolve DATA_DIR: explicit OMNIHUB_DATA_DIR > writable ./data > %LOCALAPPDATA%\\OmniHub\\data."""
+    env_dir = (os.environ.get("OMNIHUB_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    portable_dir = (project_root / "data").resolve()
+    if _is_dir_writable(portable_dir):
+        return portable_dir
+    return _default_appdata_data_dir()
+
+
+DATA_DIR = _resolve_data_dir(PROJECT_ROOT)
 TG_DATA_DIR = DATA_DIR / "telegram"
 LUMI_DATA_DIR = DATA_DIR / "lumiscan"
 WEBVIEW_STORAGE_DIR = DATA_DIR / "webview"
@@ -42,8 +76,14 @@ RUN_VALUE_NAME = "OmniHub"
 
 
 def ensure_base_dirs() -> None:
-    for d in (DATA_DIR, TG_DATA_DIR, LUMI_DATA_DIR, WEBVIEW_STORAGE_DIR, BIN_DIR, MODELS_DIR):
+    for d in (DATA_DIR, TG_DATA_DIR, LUMI_DATA_DIR, WEBVIEW_STORAGE_DIR):
         d.mkdir(parents=True, exist_ok=True)
+    for optional_dir in (BIN_DIR, MODELS_DIR):
+        try:
+            optional_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # Read-only install folders (e.g. Program Files) cannot create local bin/models.
+            pass
 
 
 def get_python_exe(windowless: bool = False) -> str:
@@ -79,12 +119,13 @@ def build_internal_cmd(mode: str, *extra_args: str, windowless: bool = False) ->
 
 
 def find_ffmpeg() -> str | None:
-    """Locate ffmpeg executable from PATH, local bin/, or common Windows locations."""
+    """Locate ffmpeg executable from PATH, local bin/, DATA_DIR/bin/, or common Windows locations."""
     found = shutil.which("ffmpeg")
     if found:
         return found
     candidates = [
         BIN_DIR / "ffmpeg.exe",
+        DATA_DIR / "bin" / "ffmpeg.exe",
         Path(r"D:\Anothers\msys2\ucrt64\bin\ffmpeg.exe"),
         Path(r"C:\msys64\ucrt64\bin\ffmpeg.exe"),
         Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
@@ -97,9 +138,9 @@ def find_ffmpeg() -> str | None:
 
 def find_deno() -> str | None:
     """Locate deno executable for yt-dlp JS challenge solving."""
-    local_bin = BIN_DIR / "deno.exe"
-    if local_bin.is_file():
-        return str(local_bin)
+    for local_bin in (BIN_DIR / "deno.exe", DATA_DIR / "bin" / "deno.exe"):
+        if local_bin.is_file():
+            return str(local_bin)
     found = shutil.which("deno")
     if found:
         return found
@@ -112,21 +153,32 @@ def find_deno() -> str | None:
 def find_llama_server() -> str | None:
     """Locate portable llama-server binary if present."""
     exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
-    for candidate in (BIN_DIR / "llama" / exe_name, BIN_DIR / exe_name):
+    for candidate in (
+        BIN_DIR / "llama" / exe_name,
+        BIN_DIR / exe_name,
+        DATA_DIR / "bin" / "llama" / exe_name,
+        DATA_DIR / "bin" / exe_name,
+    ):
         if candidate.is_file():
             return str(candidate)
     return shutil.which("llama-server")
 
 
 def list_gguf_models() -> list[dict[str, str | float]]:
-    """Return all .gguf models in OmniHub/models sorted by name."""
-    if not MODELS_DIR.is_dir():
-        return []
+    """Return all .gguf models in OmniHub/models or DATA_DIR/models sorted by name."""
     models: list[dict[str, str | float]] = []
-    for path in sorted(MODELS_DIR.glob("*.gguf")):
-        try:
-            size_mb = round(path.stat().st_size / (1024 * 1024), 1)
-        except OSError:
-            size_mb = 0.0
-        models.append({"name": path.name, "path": str(path), "size_mb": size_mb})
+    seen: set[Path] = set()
+    for base_dir in (MODELS_DIR, DATA_DIR / "models"):
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.glob("*.gguf")):
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                size_mb = round(path.stat().st_size / (1024 * 1024), 1)
+            except OSError:
+                size_mb = 0.0
+            models.append({"name": path.name, "path": str(path), "size_mb": size_mb})
     return models

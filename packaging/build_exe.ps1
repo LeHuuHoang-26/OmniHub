@@ -48,10 +48,12 @@ if (Test-Path $DenoSrc) {
 @"
 OmniHub Desktop (Windows Portable)
 ==================================
-1. Giai nen toan bo thu muc nay vao mot noi bat ky (vd: D:\Apps\OmniHub).
-2. Chay truc tiep file OmniHub.exe (khong can cai Python).
-3. Tat ca du lieu nguoi dung (lich hoc, cau hinh, log xoay vong 2MB) duoc luu trong thu muc data\ ngay canh OmniHub.exe.
-4. Neu can AI Local (GGUF), chep file .gguf vao thu muc models\ va llama-server.exe vao bin\.
+1. Giai nen toan bo thu muc nay vao mot noi bat ky (khuyen nghi: D:\Apps\OmniHub hoac C:\Program Files\OmniHub).
+2. Chay truc tiep file OmniHub.exe (khong can cai Python, khong can quyen Admin).
+3. Du lieu nguoi dung (lich hoc, cau hinh, log xoay vong 2MB) duoc luu tai:
+   - Thu muc data\ ngay canh OmniHub.exe (neu thu muc co quyen ghi - che do Portable), HOAC
+   - %LOCALAPPDATA%\OmniHub\data (tu dong chuyen sang khi dat trong Program Files).
+4. Neu can AI Local (GGUF), chep file .gguf vao models\ (hoac %LOCALAPPDATA%\OmniHub\data\models) va llama-server.exe vao bin\.
 "@ | Set-Content -Encoding UTF8 (Join-Path $DistDir "HUONG_DAN.txt")
 
 if (-not $SkipZip) {

@@ -2662,6 +2662,55 @@ class TestOmniHub(unittest.TestCase):
             if str(omni_bot_dir) in sys.path:
                 sys.path.remove(str(omni_bot_dir))
 
+    def test_26_readonly_install_dir_fallback(self) -> None:
+        import tempfile
+        from unittest import mock
+        import core.paths as core_paths
+
+        with tempfile.TemporaryDirectory(prefix="omnihub_paths_test_") as td:
+            base = Path(td)
+            fake_root = base / "Program Files" / "OmniHub"
+            fake_localappdata = base / "LocalAppData"
+            explicit_dir = base / "ExplicitData"
+
+            # 1. Explicit OMNIHUB_DATA_DIR always wins
+            with mock.patch.dict(os.environ, {"OMNIHUB_DATA_DIR": str(explicit_dir)}, clear=False):
+                self.assertEqual(core_paths._resolve_data_dir(fake_root), explicit_dir.resolve())
+
+            # 2. Writable portable ./data is preferred when no env override
+            clean_env = {k: v for k, v in os.environ.items() if k != "OMNIHUB_DATA_DIR"}
+            clean_env["LOCALAPPDATA"] = str(fake_localappdata)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(core_paths._resolve_data_dir(fake_root), (fake_root / "data").resolve())
+
+            # 3. Read-only Program Files (WinError 5) falls back cleanly to %LOCALAPPDATA%\OmniHub\data
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(core_paths, "_is_dir_writable", return_value=False),
+            ):
+                resolved = core_paths._resolve_data_dir(fake_root)
+                self.assertEqual(resolved, (fake_localappdata / "OmniHub" / "data").resolve())
+
+            # 4. ensure_base_dirs ignores PermissionError on optional BIN_DIR / MODELS_DIR
+            writable_data = base / "UserData"
+
+            class _ReadOnlyPath:
+                def mkdir(self, *args: object, **kwargs: object) -> None:
+                    raise PermissionError(13, "Access is denied")
+
+            with (
+                mock.patch.object(core_paths, "DATA_DIR", writable_data),
+                mock.patch.object(core_paths, "TG_DATA_DIR", writable_data / "telegram"),
+                mock.patch.object(core_paths, "LUMI_DATA_DIR", writable_data / "lumiscan"),
+                mock.patch.object(core_paths, "WEBVIEW_STORAGE_DIR", writable_data / "webview"),
+                mock.patch.object(core_paths, "BIN_DIR", _ReadOnlyPath()),
+                mock.patch.object(core_paths, "MODELS_DIR", _ReadOnlyPath()),
+            ):
+                core_paths.ensure_base_dirs()
+                self.assertTrue((writable_data / "telegram").is_dir())
+                self.assertTrue((writable_data / "lumiscan").is_dir())
+                self.assertTrue((writable_data / "webview").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

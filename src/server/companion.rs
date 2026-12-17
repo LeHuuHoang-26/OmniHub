@@ -207,35 +207,11 @@ impl CompanionManager {
             })
             .unwrap_or_default();
 
-        // Always ensure bundled OmniMedia Saver extension is registered at index 0
-        let builtin_dir = p.app_root.join("extension");
-        if builtin_dir.join("manifest.json").is_file() {
-            let builtin_path = builtin_dir.to_string_lossy().to_string();
-            if let Some(existing) = extensions.iter_mut().find(|e| e.builtin) {
-                existing.path = builtin_path;
-                existing.companion_mode = "shared".to_string();
-            } else {
-                let m_name = fs::read_to_string(builtin_dir.join("manifest.json"))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                    .unwrap_or_else(|| "OmniMedia Saver".to_string());
-                extensions.insert(
-                    0,
-                    ExtensionEntry {
-                        id: "builtin_omnimedia".to_string(),
-                        name: m_name,
-                        path: builtin_path,
-                        builtin: true,
-                        managed_copy: false,
-                        note: "Tiện ích mở rộng tích hợp sẵn kết nối OmniMedia Companion :17892.".to_string(),
-                        companion_mode: "shared".to_string(),
-                        companion_script: String::new(),
-                        companion_args: String::new(),
-                        companion_auto_start: false,
-                    },
-                );
-            }
+        // Strip any legacy bundled OmniMedia Saver entry now that extensions are managed externally
+        let prev_len = extensions.len();
+        extensions.retain(|e| !e.builtin && e.id != "builtin_omnimedia");
+        if extensions.len() != prev_len {
+            let _ = atomic_write_json(&ext_config_path, &json!({ "items": &extensions }));
         }
 
         let output_dir = default_downloads_subdir("OmniMediaSaver");
@@ -1125,15 +1101,9 @@ async fn comp_open_output_dir(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "output_dir": p.to_string_lossy() }))
 }
 
-async fn comp_open_ext_dir() -> Response {
-    let ext_dir = paths().app_root.join("extension");
-    if !ext_dir.is_dir() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "detail": "Không tìm thấy thư mục extension trong OmniHub." })),
-        )
-            .into_response();
-    }
+async fn comp_open_ext_dir(State(st): State<AppState>) -> Response {
+    let ext_dir = st.companion.vault_dir.clone();
+    let _ = fs::create_dir_all(&ext_dir);
     let _ = open_in_explorer(&ext_dir, false);
     Json(json!({ "ok": true, "extension_dir": ext_dir.to_string_lossy() })).into_response()
 }
@@ -1186,13 +1156,6 @@ async fn update_ext(
 
 async fn delete_ext(State(st): State<AppState>, AxumPath(ext_id): AxumPath<String>) -> Response {
     let mut g = st.companion.inner.lock().unwrap();
-    if g.extensions.iter().any(|x| x.id == ext_id && x.builtin) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "Không thể xóa extension tích hợp sẵn." })),
-        )
-            .into_response();
-    }
     let before = g.extensions.len();
     g.extensions.retain(|x| x.id != ext_id);
     if g.extensions.len() == before {

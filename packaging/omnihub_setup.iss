@@ -79,6 +79,10 @@ Name: "media\ffmpeg"; Description: "FFmpeg + FFprobe (Tăng tốc phát H.264 Te
 Name: "desktopicon"; Description: "Tạo biểu tượng trên Desktop"; GroupDescription: "Tùy chọn bổ sung:"
 Name: "autostart"; Description: "Khởi chạy ngầm cùng Windows (chế độ khay hệ thống)"; GroupDescription: "Tùy chọn bổ sung:"; Flags: unchecked
 
+[InstallDelete]
+; Remove legacy bundled extension directory when upgrading from older builds
+Type: filesandordirs; Name: "{app}\extension"
+
 [Files]
 ; Core files (excluding OCR offline assets, user data/, and portable-only batch scripts)
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Components: core; Excludes: "data\*,data,bin\onnxruntime.dll,models\viesvtr_v7.onnx,Tao_Shortcut_OmniHub.bat,install_shortcut.ps1,Uninstall_OmniHub.bat,uninstall.ps1"; Flags: ignoreversion recursesubdirs createallsubdirs

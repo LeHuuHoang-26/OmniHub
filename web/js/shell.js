@@ -114,7 +114,7 @@ async function ensureTabModule(tab) {
   if (tabPromises[tab]) return tabPromises[tab];
   const loaders = {
     lnkscan: () => import("./lnkscan.js?v=15").then((m) => m.initLnkScan(tabCtx)),
-    extension: () => import("./extension.js").then((m) => m.initExtension(tabCtx)),
+    extension: () => import("./extension.js?v=2").then((m) => m.initExtension(tabCtx)),
     bot: () => import("./bot.js?v=4").then((m) => m.initBot(tabCtx)),
     system: () => import("./system.js").then((m) => m.initSystem(tabCtx)),
   };

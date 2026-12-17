@@ -58,7 +58,7 @@ function syncSelectedExtensionCompanion(ext, forceHydrate = false) {
     return;
   }
   card.classList.remove("hidden");
-  const mode = ext.builtin ? "shared" : ext.companion_mode || "none";
+  const mode = ext.companion_mode || "none";
 
   const titleEl = $("#extCompTitle");
   if (titleEl) {
@@ -71,17 +71,10 @@ function syncSelectedExtensionCompanion(ext, forceHydrate = false) {
   }
 
   const modeBar = $("#extCompModeBar");
-  const builtinPill = $("#extCompBuiltinPill");
-  if (ext.builtin) {
-    modeBar?.classList.add("hidden");
-    builtinPill?.classList.remove("hidden");
-  } else {
-    builtinPill?.classList.add("hidden");
-    modeBar?.classList.remove("hidden");
-    modeBar?.querySelectorAll(".ext-mode-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.compMode === mode);
-    });
-  }
+  modeBar?.classList.remove("hidden");
+  modeBar?.querySelectorAll(".ext-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.compMode === mode);
+  });
 
   $("#extCompNoneNote")?.classList.toggle("hidden", mode !== "none");
   $("#extCompSharedPane")?.classList.toggle("hidden", mode !== "shared");
@@ -144,11 +137,7 @@ function renderSelectedExtension(forceHydrateCompanion = false) {
   const mvBadge = ext.manifest_version ? `<span class="badge">MV${ext.manifest_version}</span>` : "";
   const verBadge = ext.version ? `<span class="badge">v${esc(ext.version)}</span>` : "";
   const statusBadge = `<span class="badge ${ext.valid ? "ok" : "err"}">${esc(ext.status_text || (ext.valid ? "Sẵn sàng" : "Lỗi"))}</span>`;
-  const tagBadge = ext.builtin
-    ? '<span class="badge run">Tích hợp</span>'
-    : ext.managed_copy
-    ? '<span class="badge">Bản sao</span>'
-    : "";
+  const tagBadge = ext.managed_copy ? '<span class="badge">Bản sao</span>' : "";
 
   const allPerms = [...(ext.permissions || []), ...(ext.host_permissions || [])];
   const shownPerms = allPerms.slice(0, 14);
@@ -282,7 +271,7 @@ async function refreshExtensions(forceRender = false, forceHydrateCompanion = fa
     updateExtensionCompanionKpi();
 
     if (!state.selectedExtId || !items.some((x) => x.id === state.selectedExtId)) {
-      state.selectedExtId = (items.find((x) => x.builtin) || items[0] || {}).id || "";
+      state.selectedExtId = (items[0] || {}).id || "";
     }
 
     const sig = JSON.stringify({
@@ -295,7 +284,7 @@ async function refreshExtensions(forceRender = false, forceHydrateCompanion = fa
 
     const listEl = $("#extList");
     if (!items.length) {
-      listEl.innerHTML = '<div class="empty-msg">Chưa có extension nào.</div>';
+      listEl.innerHTML = '<div class="empty-msg">Chưa có extension nào. Hãy dán hoặc chọn thư mục chứa manifest.json để thêm.</div>';
       renderSelectedExtension(forceHydrateCompanion);
       return;
     }
@@ -305,11 +294,7 @@ async function refreshExtensions(forceRender = false, forceHydrateCompanion = fa
         const selCls = ext.id === state.selectedExtId ? "selected" : "";
         const invCls = ext.valid ? "" : "is-invalid";
         const verTag = ext.version ? `<span class="badge">v${esc(ext.version)}</span>` : "";
-        const kindTag = ext.builtin
-          ? '<span class="badge run">Tích hợp</span>'
-          : ext.managed_copy
-          ? '<span class="badge">Bản sao</span>'
-          : "";
+        const kindTag = ext.managed_copy ? '<span class="badge">Bản sao</span>' : "";
         let compTag = "";
         if (ext.companion_mode === "shared") {
           const on = Boolean(state.lastCompStatus?.running);
@@ -332,7 +317,7 @@ async function refreshExtensions(forceRender = false, forceHydrateCompanion = fa
                 <div class="ext-tile-actions">
                   <button type="button" class="btn btn-secondary btn-xs ext-copy-path" data-id="${esc(ext.id)}">Copy</button>
                   <button type="button" class="btn btn-ghost btn-xs ext-open-dir" data-id="${esc(ext.id)}">Mở</button>
-                  ${ext.builtin ? "" : `<button type="button" class="btn btn-ghost btn-xs ext-del" data-id="${esc(ext.id)}" title="Xóa extension">&times;</button>`}
+                  <button type="button" class="btn btn-ghost btn-xs ext-del" data-id="${esc(ext.id)}" title="Xóa extension">&times;</button>
                 </div>
               </div>
             </div>
@@ -475,7 +460,7 @@ export function initExtension(ctx) {
     if (!btn || !state.selectedExtId || state.extCustomBusy) return;
     const mode = btn.dataset.compMode || "none";
     const ext = (state.extensions || []).find((x) => x.id === state.selectedExtId);
-    if (!ext || ext.builtin || ext.companion_mode === mode) return;
+    if (!ext || ext.companion_mode === mode) return;
     state.extCustomBusy = true;
     try {
       await reqJson(`/api/companion/extensions/${encodeURIComponent(ext.id)}/companion`, {

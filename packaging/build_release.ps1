@@ -37,6 +37,8 @@ Copy-Item -Recurse -Force (Join-Path $Root "modules_static\*") (Join-Path $Stage
 if (Test-Path (Join-Path $Root "extension")) {
     Copy-Item -Recurse -Force (Join-Path $Root "extension") (Join-Path $StageCore "extension")
 }
+Copy-Item -Force (Join-Path $PSScriptRoot "Tao_Shortcut_OmniHub.bat") (Join-Path $StageCore "Tao_Shortcut_OmniHub.bat")
+Copy-Item -Force (Join-Path $PSScriptRoot "install_shortcut.ps1") (Join-Path $StageCore "install_shortcut.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "Uninstall_OmniHub.bat") (Join-Path $StageCore "Uninstall_OmniHub.bat")
 Copy-Item -Force (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $StageCore "uninstall.ps1")
 
@@ -45,8 +47,9 @@ OmniHub Desktop - Native Rust Edition (Windows Portable)
 ========================================================
 1. Giai nen vao thu muc bat ky (ho tro ca Program Files, tu chuyen du lieu sang %LOCALAPPDATA%\OmniHub-Rust\data).
 2. Chay truc tiep OmniHub.exe (khong can Python, khong can .NET, khong can quyen Admin).
-3. Che do chay ngam: OmniHub.exe --minimized | Che do server khong cua so: OmniHub.exe --no-ui
-4. De go cai dat sach: bam dup Uninstall_OmniHub.bat.
+3. Tao Shortcut Desktop + Start Menu + Dang ky Windows Apps: bam dup Tao_Shortcut_OmniHub.bat.
+4. Che do chay ngam: OmniHub.exe --minimized | Che do server khong cua so: OmniHub.exe --no-ui
+5. De go cai dat sach (tu don shortcut, Registry va du lieu): bam dup Uninstall_OmniHub.bat.
 "@ | Set-Content -Encoding UTF8 (Join-Path $StageCore "HUONG_DAN.txt")
 
 $DistCore = Join-Path $Root "dist\OmniHub-Rust"

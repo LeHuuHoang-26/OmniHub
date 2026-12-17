@@ -71,6 +71,20 @@ const PYWEBVIEW_BRIDGE_JS: &str = r#"
 })();
 "#;
 
+fn load_window_icon() -> Option<tao::window::Icon> {
+    let ico_path = paths().assets_dir.join("omnihub.ico");
+    if let Ok(img) = image::open(&ico_path) {
+        let rgba = img
+            .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if let Ok(icon) = tao::window::Icon::from_rgba(rgba.into_raw(), w, h) {
+            return Some(icon);
+        }
+    }
+    None
+}
+
 fn load_tray_icon() -> Option<Icon> {
     let ico_path = paths().assets_dir.join("omnihub.ico");
     if let Ok(img) = image::open(&ico_path) {
@@ -178,6 +192,7 @@ pub fn run_desktop_shell(
 
     let main_win = WindowBuilder::new()
         .with_title(APP_NAME)
+        .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_maximized(true)
         .with_visible(!start_minimized)

@@ -117,17 +117,43 @@ if (-not $SkipRegistry) {
     }
 }
 
-Write-Host "[3/5] Dang don dep file tam va shortcut..." -ForegroundColor Cyan
+Write-Host "[3/5] Dang don dep file tam, shortcut va dang ky Windows Apps..." -ForegroundColor Cyan
 $tempDir = [System.IO.Path]::GetTempPath()
 Get-ChildItem -Path $tempDir -Filter "omnihub_snip_*.png" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-$shortcutCandidates = @(
-    (Join-Path ([Environment]::GetFolderPath("Desktop")) "OmniHub.lnk"),
-    (Join-Path ([Environment]::GetFolderPath("Programs")) "OmniHub.lnk")
-)
-foreach ($lnk in $shortcutCandidates) {
-    if (Test-Path -LiteralPath $lnk) {
-        Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
-        Write-Host "      Da xoa shortcut: $lnk" -ForegroundColor Green
+
+# Chi xoa shortcut tren Desktop / Start Menu tro dung ve $InstallDir nay (an toan khi cai song song Py/Core/Full)
+$ws = New-Object -ComObject WScript.Shell
+$normInstall = $InstallDir.TrimEnd('\').ToLowerInvariant()
+foreach ($dir in @(([Environment]::GetFolderPath("Desktop")), ([Environment]::GetFolderPath("Programs")))) {
+    if (-not (Test-Path -LiteralPath $dir)) { continue }
+    Get-ChildItem -LiteralPath $dir -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            $sc = $ws.CreateShortcut($_.FullName)
+            $tgt = [string]$sc.TargetPath
+            if ($tgt -and $tgt.ToLowerInvariant().StartsWith($normInstall)) {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                Write-Host "      Da xoa shortcut: $($_.FullName)" -ForegroundColor Green
+            }
+        } catch {}
+    }
+}
+# Xoa thu muc rong OmniHub* trong Start Menu\Programs
+Get-ChildItem -LiteralPath ([Environment]::GetFolderPath("Programs")) -Directory -Filter "OmniHub*" -ErrorAction SilentlyContinue | ForEach-Object {
+    $left = Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $left) {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        Write-Host "      Da xoa thu muc Start Menu rong: $($_.FullName)" -ForegroundColor Green
+    }
+}
+# Xoa dang ky Windows Installed Apps (HKCU\...\Uninstall\OmniHub*) trung InstallLocation
+if (-not $SkipRegistry) {
+    $uninstRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    Get-ChildItem -Path $uninstRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "OmniHub*" } | ForEach-Object {
+        $loc = (Get-ItemProperty -Path $_.PSPath -Name "InstallLocation" -ErrorAction SilentlyContinue).InstallLocation
+        if ($loc -and ($loc.TrimEnd('\').ToLowerInvariant() -eq $normInstall)) {
+            Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "      Da xoa dang ky Windows Apps: $($_.PSChildName)" -ForegroundColor Green
+        }
     }
 }
 

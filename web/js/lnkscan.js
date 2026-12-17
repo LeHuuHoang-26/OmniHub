@@ -1228,13 +1228,19 @@ export function initLnkScan(_ctx) {
           : ""}`
       : "";
 
+    const loginNoteHtml = item.needs_login_hint
+      ? `<div class="lnk-login-note">
+           <span>Nếu ảnh chưa đủ sâu hãy đăng nhập để duyệt cookie</span>
+           <button class="btn btn-secondary btn-xs" type="button" data-lnk-open-auth="${esc(item.url || "")}">Đăng nhập</button>
+         </div>`
+      : "";
+
     return `
       <div class="lnk-sec-box sec-image" data-lnk-img-sec="${idx}">
         <div class="lnk-sec-head">
           <div class="lnk-sec-title">
             <span class="lnk-sec-dot"></span>
             <span>Ảnh (${selectedCount}/${total})</span>
-            ${item.deep_scanned ? `<span class="badge ok">Quét sâu</span>` : ""}
             ${item.has_fullres_resolver ? `<span class="badge ok">Ảnh gốc 4K</span>` : ""}
           </div>
           <div class="fb-btn-group">
@@ -1243,6 +1249,7 @@ export function initLnkScan(_ctx) {
             <button class="btn btn-primary btn-sm" type="button" data-lnk-dl-img="${idx}">Tải Ảnh (${selectedCount})</button>
           </div>
         </div>
+        ${loginNoteHtml}
         <div class="lnk-img-controls">
           <select class="select lnk-img-qual-sel" data-lnk-img-qual="${idx}" title="Chọn mức phân giải khi tải ảnh">
             ${_imageQualityOptionsHtml(curImgQual)}
@@ -1482,8 +1489,6 @@ export function initLnkScan(_ctx) {
       toast("Hãy dán ít nhất 1 đường dẫn để quét.", "err");
       return;
     }
-    const deepScan = !!$("#lnkDeepScanChk")?.checked;
-    const drillDown = !!$("#lnkDrillDownChk")?.checked;
     const maxImages = Math.max(20, Math.min(1500, parseInt($("#lnkMaxImagesInput")?.value || "600", 10) || 600));
     const useAuth = $("#lnkUseAuthProfileChk") ? !!$("#lnkUseAuthProfileChk").checked : true;
 
@@ -1491,13 +1496,11 @@ export function initLnkScan(_ctx) {
     const status = $("#lnkScanStatus");
     if (btn) {
       btn.disabled = true;
-      btn.textContent = deepScan ? "Đang quét sâu..." : "Đang quét...";
+      btn.textContent = "Đang quét...";
     }
     if (status) {
       status.classList.remove("hidden");
-      status.textContent = deepScan
-        ? "Đang mở Edge ngầm cuộn trang & bắt ảnh gốc..."
-        : "Đang phân tích Video, Ảnh và nội dung Bài viết...";
+      status.textContent = "Đang phân tích Video, Ảnh gốc và nội dung Bài viết...";
     }
     try {
       const data = await reqJson("/api/lnkscan/scan", {
@@ -1505,8 +1508,8 @@ export function initLnkScan(_ctx) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: rawText,
-          deep_scan: deepScan,
-          drill_down: drillDown,
+          deep_scan: false,
+          drill_down: true,
           max_images: maxImages,
           use_auth_profile: useAuth,
         }),
@@ -1514,8 +1517,7 @@ export function initLnkScan(_ctx) {
       state.lnkPreviews = data.items || [];
       state.lnkSelectedIdx = -1;
       if (status) {
-        const deepCnt = state.lnkPreviews.filter((x) => x.deep_scanned).length;
-        status.textContent = `Đã quét xong ${state.lnkPreviews.length} đường dẫn${deepCnt ? ` (${deepCnt} link quét sâu JS)` : ""}.`;
+        status.textContent = `Đã quét xong ${state.lnkPreviews.length} đường dẫn.`;
       }
       renderResults();
     } catch (e) {
@@ -1786,6 +1788,21 @@ export function initLnkScan(_ctx) {
         renderResults();
         toast(`Đã xóa quy tắc vùng cho ${item.host}.`, "ok");
       }
+      return;
+    }
+
+    const openAuthBtn = ev.target.closest("[data-lnk-open-auth]");
+    if (openAuthBtn) {
+      const rawUrl = String(openAuthBtn.dataset.lnkOpenAuth || "").trim();
+      if (rawUrl && $("#lnkAuthUrlInput")) {
+        try {
+          const u = new URL(rawUrl);
+          $("#lnkAuthUrlInput").value = `${u.protocol}//${u.host}`;
+        } catch {
+          $("#lnkAuthUrlInput").value = rawUrl;
+        }
+      }
+      openAuthModal();
       return;
     }
 

@@ -393,4 +393,57 @@ mod tests {
         let cropped = crop_image_by_norm_box(&img, [0.25, 0.5, 0.75, 1.0]);
         assert_eq!(cropped.dimensions(), (200, 200));
     }
+
+    #[test]
+    fn test_10_lnkscan_pikpak_file_info_fullres_and_login_hint() {
+        use crate::server::lnkscan::cdp::parse_media_api_json;
+        use crate::server::lnkscan::{compute_needs_login_hint, LnkPhotoItem};
+
+        // 1. PikPak share/detail with empty web_content_link -> marks is_thumbnail_only = true & keeps file_id
+        let share_list_json = r#"{
+            "files": [
+                {
+                    "id": "FILE_4K_001",
+                    "kind": "drive#file",
+                    "name": "photo_4k.png",
+                    "mime_type": "image/png",
+                    "thumbnail_link": "https://thumb.mypikpak.com/small/photo_4k.png?x-oss-process=image/resize,w_320",
+                    "web_content_link": ""
+                }
+            ]
+        }"#;
+        let (imgs, _) = parse_media_api_json(
+            "https://api-drive.mypikpak.com/drive/v1/share/detail?share_id=S1",
+            share_list_json,
+        );
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].file_id, "FILE_4K_001");
+        assert!(imgs[0].is_thumbnail_only, "Missing web_content_link MUST be flagged as thumbnail-only");
+
+        // 2. When only thumbnails returned (or unauthenticated on PikPak), login hint MUST be true
+        let low_photos = vec![LnkPhotoItem {
+            index: 0,
+            url: imgs[0].url.clone(),
+            alt: "photo_4k.png".into(),
+            width: 320,
+            height: 240,
+            preview_url: String::new(),
+            full_url: String::new(),
+        }];
+        assert!(compute_needs_login_hint("mypikpak.com", "https://mypikpak.com/s/S1", &low_photos, false, true));
+        assert!(compute_needs_login_hint("example.org", "https://example.org/gallery", &low_photos, false, false));
+
+        // 3. Once logged-in & 4K web_content_link resolved, login hint MUST clear
+        let hd_photos = vec![LnkPhotoItem {
+            index: 0,
+            url: "https://dl.mypikpak.com/orig/photo_4k.png".into(),
+            alt: "photo_4k.png".into(),
+            width: 3840,
+            height: 2160,
+            preview_url: String::new(),
+            full_url: String::new(),
+        }];
+        assert!(!compute_needs_login_hint("mypikpak.com", "https://mypikpak.com/s/S1", &hd_photos, true, false));
+        assert!(!compute_needs_login_hint("example.org", "https://example.org/gallery", &hd_photos, false, false));
+    }
 }

@@ -3086,6 +3086,21 @@ code {
   margin-left: auto;
 }
 
+.lnk-login-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  background: rgba(230, 158, 56, 0.13);
+  border: 1px solid rgba(230, 158, 56, 0.42);
+}
+
 /* Overview URL row card inside "Tất cả" tab */
 .lnk-link-row-card {
   background: var(--bg);

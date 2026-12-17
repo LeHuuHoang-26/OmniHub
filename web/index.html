@@ -13,7 +13,7 @@
     } catch (_e) {}
   </script>
   <link rel="stylesheet" href="/static/tokens.css?v=1" />
-  <link rel="stylesheet" href="/static/styles.css?v=32" />
+  <link rel="stylesheet" href="/static/styles.css?v=33" />
 </head>
 <body>
   <div id="hubShell" class="hub-shell" data-active-tab="lumiscan">
@@ -153,21 +153,7 @@
             <div class="lnk-col-left">
               <div class="card lnk-input-card">
                 <label class="field-label" for="lnkUrlInput">Dán đường dẫn cần quét (tối đa 15 link)</label>
-                <textarea id="lnkUrlInput" class="textarea lnk-url-textarea" rows="3" placeholder="Facebook, YouTube, bài báo, blog, webnovel hoặc ảnh/video trực tiếp..."></textarea>
-                <div class="lnk-deep-row">
-                  <label class="lnk-inline-opt" title="Tự mở Edge ngầm để cuộn trang SPA/Infinite Scroll và bắt JSON ảnh gốc">
-                    <input id="lnkDeepScanChk" type="checkbox" />
-                    <span>Quét sâu (cuộn trang JS)</span>
-                  </label>
-                  <label class="lnk-inline-opt" title="Đi sâu vào trang con / Lightbox của từng tấm để tìm bản gốc nét nhất">
-                    <input id="lnkDrillDownChk" type="checkbox" />
-                    <span>Mở sâu ảnh gốc</span>
-                  </label>
-                  <label class="lnk-inline-opt lnk-max-img-opt" title="Số ảnh tối đa thu thập mỗi link">
-                    <span>Tối đa:</span>
-                    <input id="lnkMaxImagesInput" type="number" class="input lnk-chap-input" min="20" max="1500" step="50" value="600" />
-                  </label>
-                </div>
+                <textarea id="lnkUrlInput" class="textarea lnk-url-textarea" rows="3" placeholder="Facebook, YouTube, PikPak, bài báo, blog, webnovel hoặc ảnh/video trực tiếp..."></textarea>
                 <div class="lnk-input-actions">
                   <select id="lnkQualitySelect" class="select lnk-quality-sel" title="Chất lượng chung cho Video và Ảnh">
                     <option value="original">Chất lượng: Gốc / 4K (Tốt nhất)</option>
@@ -184,6 +170,10 @@
                       <option value="audio">Video: Chỉ âm thanh (MP3)</option>
                     </optgroup>
                   </select>
+                  <label class="lnk-inline-opt" title="Số ảnh tối đa thu thập mỗi link">
+                    <span>Tối đa:</span>
+                    <input id="lnkMaxImagesInput" type="number" class="input lnk-chap-input" min="20" max="1500" step="50" value="600" />
+                  </label>
                   <div class="fb-btn-group">
                     <button id="lnkPasteBtn" class="btn btn-ghost btn-sm" type="button">Dán</button>
                     <button id="lnkScanBtn" class="btn btn-primary btn-sm" type="button">Quét Link</button>
@@ -882,6 +872,6 @@
   </div>
 
   <div id="hubToast" class="hub-toast-container"></div>
-  <script type="module" src="/static/js/shell.js?v=19"></script>
+  <script type="module" src="/static/js/shell.js?v=20"></script>
 </body>
 </html>

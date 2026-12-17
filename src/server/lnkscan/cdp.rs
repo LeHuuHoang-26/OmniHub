@@ -6,12 +6,13 @@
 //! - Harvests granular paragraph & `<br>`-separated text-line blocks via `Range.getBoundingClientRect()`
 //!   at `deviceScaleFactor: 1` for 1:1 Visual Region Picker alignment.
 
+use crate::config::get_dir_size_bytes;
 use crate::paths::paths;
 use crate::win_sys::{create_child_job_for_pid, kill_pid, CREATE_NO_WINDOW};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,10 @@ pub struct CdpImageItem {
     pub height: u32,
     #[serde(default)]
     pub alt: String,
+    #[serde(default)]
+    pub file_id: String,
+    #[serde(default)]
+    pub is_thumbnail_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +90,10 @@ pub struct DeepScanResult {
     pub api_images: Vec<CdpImageItem>,
     pub videos: Vec<CdpVideoItem>,
     pub cookies: Vec<CdpCookie>,
+    pub auth_headers: HashMap<String, String>,
+    pub auth_detected: bool,
+    pub fullres_resolved_count: usize,
+    pub has_thumbnail_only_items: bool,
     pub title: String,
     pub screenshot_png: Option<Vec<u8>>,
     pub page_width: u32,
@@ -163,6 +172,13 @@ pub fn find_chromium_exe(preferred: Option<&str>) -> Option<(&'static str, &'sta
     if let Some(pref) = preferred.filter(|s| !s.is_empty() && *s != "auto") {
         if let Some(hit) = found.iter().find(|b| b.0 == pref) {
             return Some(hit.clone());
+        }
+    }
+    // When "auto", ALWAYS prioritize whichever browser actually has a saved login profile (> 4 KB)
+    for b in &found {
+        let dir = paths().data_dir.join(format!("lnkscan_profile_{}", b.0));
+        if dir.is_dir() && get_dir_size_bytes(&dir) > 4096 {
+            return Some(b.clone());
         }
     }
     found.into_iter().next()
@@ -453,10 +469,12 @@ pub(crate) fn parse_media_api_json(
                     height: vh,
                 });
             }
-        } else if is_image || (is_pikpak && !thumb_link.is_empty() && !web_link.is_empty()) {
+        } else if is_image || (is_pikpak && !thumb_link.is_empty()) {
             let imeta = &f["image_media_metadata"];
             let iw = imeta["width"].as_u64().unwrap_or(media_w as u64) as u32;
             let ih = imeta["height"].as_u64().unwrap_or(media_h as u64) as u32;
+            let file_id = f["id"].as_str().unwrap_or("").trim().to_string();
+            let has_real_fullres = web_link.starts_with("http") || !best_hd.is_empty();
             let best_img = if web_link.starts_with("http") {
                 web_link
             } else if !best_hd.is_empty() {
@@ -472,6 +490,8 @@ pub(crate) fn parse_media_api_json(
                     width: iw,
                     height: ih,
                     alt: name,
+                    file_id,
+                    is_thumbnail_only: !has_real_fullres,
                 });
             }
         }
@@ -603,6 +623,10 @@ struct CdpNetTracker {
     api_reqs: Vec<(String, String)>,
     seen_req_ids: HashSet<String>,
     video_urls: Vec<String>,
+    auth_headers: HashMap<String, String>,
+    api_origin: String,
+    share_id: String,
+    pass_code_token: String,
 }
 
 impl CdpNetTracker {
@@ -611,12 +635,58 @@ impl CdpNetTracker {
             api_reqs: Vec::new(),
             seen_req_ids: HashSet::new(),
             video_urls: Vec::new(),
+            auth_headers: HashMap::new(),
+            api_origin: String::new(),
+            share_id: String::new(),
+            pass_code_token: String::new(),
+        }
+    }
+
+    fn capture_share_params(&mut self, url: &str) {
+        if let Ok(parsed) = Url::parse(url) {
+            if self.api_origin.is_empty() && url.contains("/drive/v1/") {
+                if let Some(host) = parsed.host_str() {
+                    let port = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
+                    self.api_origin = format!("{}://{}{}", parsed.scheme(), host, port);
+                }
+            }
+            for (k, v) in parsed.query_pairs() {
+                if k == "share_id" && !v.is_empty() && self.share_id.is_empty() {
+                    self.share_id = v.to_string();
+                } else if k == "pass_code_token" && !v.is_empty() && self.pass_code_token.is_empty() {
+                    self.pass_code_token = v.to_string();
+                }
+            }
         }
     }
 
     fn on_event(&mut self, v: &Value) {
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        if method == "Network.responseReceived" {
+        if method == "Network.requestWillBeSent" {
+            let req = &v["params"]["request"];
+            let url = req["url"].as_str().unwrap_or("");
+            if url.contains("/drive/v1/") || url.contains("mypikpak") || url.contains("pikpak") {
+                self.capture_share_params(url);
+                if let Some(hdrs) = req["headers"].as_object() {
+                    for (k, val) in hdrs {
+                        let kl = k.to_lowercase();
+                        if matches!(
+                            kl.as_str(),
+                            "authorization"
+                                | "x-captcha-token"
+                                | "x-device-id"
+                                | "x-client-version"
+                        ) {
+                            if let Some(s) = val.as_str() {
+                                if !s.trim().is_empty() {
+                                    self.auth_headers.insert(k.clone(), s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if method == "Network.responseReceived" {
             let params = &v["params"];
             let req_id = params["requestId"].as_str().unwrap_or("");
             let resp = &params["response"];
@@ -628,6 +698,7 @@ impl CdpNetTracker {
                     && is_interesting_api_url(url, mime)
                     && self.seen_req_ids.insert(req_id.to_string())
                 {
+                    self.capture_share_params(url);
                     self.api_reqs.push((req_id.to_string(), url.to_string()));
                 }
                 if is_direct_video_network_url(url, mime)
@@ -837,9 +908,147 @@ async fn run_cdp_session(
                     body_str.to_string()
                 };
                 if !decoded.is_empty() {
+                    if tracker.pass_code_token.is_empty() {
+                        if let Ok(jv) = serde_json::from_str::<Value>(&decoded) {
+                            if let Some(pct) = jv["pass_code_token"].as_str() {
+                                if !pct.is_empty() {
+                                    tracker.pass_code_token = pct.to_string();
+                                }
+                            }
+                        }
+                    }
                     let (imgs, vids) = parse_media_api_json(&api_url, &decoded);
                     api_images.extend(imgs);
                     api_videos.extend(vids);
+                }
+            }
+        }
+    }
+
+    // Resolve TRUE 4K `web_content_link` for PikPak/drive items that only returned thumbnails in list API!
+    let mut fullres_resolved_count = api_images.iter().filter(|i| !i.is_thumbnail_only).count();
+    let mut auth_detected = tracker
+        .auth_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"));
+
+    let pending_ids: Vec<String> = api_images
+        .iter()
+        .filter(|i| i.is_thumbnail_only && !i.file_id.is_empty())
+        .map(|i| i.file_id.clone())
+        .take(60)
+        .collect();
+
+    if !pending_ids.is_empty() && !tracker.api_origin.is_empty() {
+        let ids_json = serde_json::to_string(&pending_ids).unwrap_or_else(|_| "[]".to_string());
+        let hdrs_json =
+            serde_json::to_string(&tracker.auth_headers).unwrap_or_else(|_| "{}".to_string());
+        let origin_json = serde_json::to_string(&tracker.api_origin).unwrap_or_else(|_| "\"\"".to_string());
+        let share_json = serde_json::to_string(&tracker.share_id).unwrap_or_else(|_| "\"\"".to_string());
+        let pct_json = serde_json::to_string(&tracker.pass_code_token).unwrap_or_else(|_| "\"\"".to_string());
+
+        let resolve_js = format!(
+            r#"(async () => {{
+                const ids = {ids_json};
+                const baseHdrs = {hdrs_json};
+                const apiOrigin = {origin_json};
+                const shareId = {share_json};
+                const passToken = {pct_json};
+                let hasAuth = Object.keys(baseHdrs).some(k => k.toLowerCase() === 'authorization');
+                // Also inspect localStorage for PikPak OAuth credentials_* access_token
+                if (!hasAuth) {{
+                    try {{
+                        for (let i = 0; i < localStorage.length; i++) {{
+                            const k = localStorage.key(i) || '';
+                            if (k.startsWith('credentials_') || k.includes('token')) {{
+                                const raw = localStorage.getItem(k) || '';
+                                if (raw.includes('access_token')) {{
+                                    const obj = JSON.parse(raw);
+                                    if (obj && obj.access_token) {{
+                                        baseHdrs['Authorization'] = (obj.token_type || 'Bearer') + ' ' + obj.access_token;
+                                        hasAuth = true;
+                                        break;
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }} catch {{}}
+                }}
+                const out = {{}};
+                const batchSize = 6;
+                for (let i = 0; i < ids.length; i += batchSize) {{
+                    const chunk = ids.slice(i, i + batchSize);
+                    await Promise.all(chunk.map(async (fid) => {{
+                        try {{
+                            let u = '';
+                            if (shareId) {{
+                                u = apiOrigin + '/drive/v1/share/file_info?share_id=' + encodeURIComponent(shareId)
+                                    + '&file_id=' + encodeURIComponent(fid)
+                                    + (passToken ? '&pass_code_token=' + encodeURIComponent(passToken) : '');
+                            }} else {{
+                                u = apiOrigin + '/drive/v1/files/' + encodeURIComponent(fid);
+                            }}
+                            const r = await fetch(u, {{ headers: baseHdrs, credentials: 'include' }});
+                            if (!r.ok) return;
+                            const d = await r.json();
+                            const fi = d.file_info || d.file || d;
+                            let best = fi.web_content_link || '';
+                            let w = (fi.image_media_metadata && fi.image_media_metadata.width) || 0;
+                            let h = (fi.image_media_metadata && fi.image_media_metadata.height) || 0;
+                            if (!best && Array.isArray(fi.medias)) {{
+                                let maxH = 0;
+                                for (const m of fi.medias) {{
+                                    const mu = (m.link && m.link.url) || m.url || '';
+                                    const mh = (m.video && m.video.height) || 0;
+                                    if (mu.startsWith('http') && mh >= maxH) {{
+                                        maxH = mh;
+                                        best = mu;
+                                    }}
+                                }}
+                            }}
+                            if (best && best.startsWith('http')) {{
+                                out[fid] = {{ url: best, width: Number(w || 0), height: Number(h || 0) }};
+                            }}
+                        }} catch {{}}
+                    }}));
+                }}
+                return {{ hasAuth, resolved: out }};
+            }})()"#,
+            ids_json = ids_json,
+            hdrs_json = hdrs_json,
+            origin_json = origin_json,
+            share_json = share_json,
+            pct_json = pct_json
+        );
+
+        if let Ok(res_val) = cdp_call!(
+            "Runtime.evaluate",
+            json!({ "expression": resolve_js, "returnByValue": true, "awaitPromise": true }),
+            25
+        ) {
+            let rv = &res_val["result"]["result"]["value"];
+            if rv["hasAuth"].as_bool().unwrap_or(false) {
+                auth_detected = true;
+            }
+            if let Some(resolved_map) = rv["resolved"].as_object() {
+                for im in &mut api_images {
+                    if let Some(hit) = resolved_map.get(&im.file_id) {
+                        if let Some(u) = hit["url"].as_str() {
+                            if u.starts_with("http") {
+                                im.url = u.to_string();
+                                im.is_thumbnail_only = false;
+                                let rw = hit["width"].as_u64().unwrap_or(0) as u32;
+                                let rh = hit["height"].as_u64().unwrap_or(0) as u32;
+                                if rw > 0 {
+                                    im.width = rw;
+                                }
+                                if rh > 0 {
+                                    im.height = rh;
+                                }
+                                fullres_resolved_count += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1193,12 +1402,32 @@ async fn run_cdp_session(
         }
     }
 
+    let has_thumbnail_only_items = api_images.iter().any(|i| i.is_thumbnail_only);
+    if !auth_detected && using_saved_profile && !cookies.is_empty() {
+        // Check if meaningful session cookies exist for target host (e.g., Facebook c_user, Pixiv PHPSESSID, etc.)
+        if let Ok(pu) = Url::parse(target_url) {
+            let th = pu.host_str().unwrap_or("").to_lowercase();
+            auth_detected = cookies.iter().any(|c| {
+                let dom = c.domain.trim_start_matches('.').to_lowercase();
+                (th == dom || th.ends_with(&format!(".{}", dom)))
+                    && matches!(
+                        c.name.to_lowercase().as_str(),
+                        "c_user" | "xs" | "sessionid" | "phpsessid" | "auth_token" | "sid" | "sapisid"
+                    )
+            });
+        }
+    }
+
     Ok(DeepScanResult {
         html,
         extra_images,
         api_images,
         videos,
         cookies,
+        auth_headers: tracker.auth_headers,
+        auth_detected,
+        fullres_resolved_count,
+        has_thumbnail_only_items,
         title,
         screenshot_png,
         page_width,

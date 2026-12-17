@@ -114,8 +114,10 @@ pub struct ScannedEntry {
     pub raw_html: String,
     pub visual_blocks: Vec<VisualBlock>,
     pub cookies: Vec<cdp::CdpCookie>,
+    pub auth_headers: HashMap<String, String>,
     pub crop_box: Option<[f64; 4]>,
     pub has_fullres_resolver: bool,
+    pub needs_login_hint: bool,
     pub deep_scanned: bool,
     pub used_auth_profile: bool,
     pub domain_rule_active: bool,
@@ -492,8 +494,10 @@ impl LnkScanState {
                     raw_html: String::new(),
                     visual_blocks: Vec::new(),
                     cookies: Vec::new(),
+                    auth_headers: HashMap::new(),
                     crop_box: None,
                     has_fullres_resolver: false,
+                    needs_login_hint: false,
                     deep_scanned: false,
                     used_auth_profile: false,
                     domain_rule_active: false,
@@ -564,8 +568,10 @@ impl LnkScanState {
                     raw_html: String::new(),
                     visual_blocks: Vec::new(),
                     cookies: Vec::new(),
+                    auth_headers: HashMap::new(),
                     crop_box: None,
                     has_fullres_resolver: false,
+                    needs_login_hint: false,
                     deep_scanned: false,
                     used_auth_profile: false,
                     domain_rule_active: false,
@@ -577,6 +583,8 @@ impl LnkScanState {
             // For Facebook / IG / TikTok when yt-dlp failed (e.g. login-gated), fall through to CDP deep scan!
         }
 
+        // Unified basic scan: always resolve full-res images (`eff_drill = true`) and auto-run CDP on SPA / gallery / login hosts
+        let eff_drill = true;
         let force_cdp = deep_scan || drill_down || is_js_heavy_or_blocked_host(&host);
         if force_cdp {
             match self
@@ -589,7 +597,7 @@ impl LnkScanState {
                     preferred_browser,
                     cookies_file,
                     max_images,
-                    drill_down,
+                    eff_drill,
                     domain_rule.as_ref(),
                 )
                 .await
@@ -600,8 +608,7 @@ impl LnkScanState {
                     return Ok(res);
                 }
                 Err(cdp_err) => {
-                    // Never silently swallow auth/CDP errors when deep_scan was requested or on login-gated SPA hosts like PikPak
-                    if deep_scan || drill_down || host.contains("pikpak") {
+                    if deep_scan || host.contains("pikpak") {
                         return Err(cdp_err);
                     }
                 }
@@ -666,8 +673,10 @@ impl LnkScanState {
                 raw_html: String::new(),
                 visual_blocks: Vec::new(),
                 cookies: Vec::new(),
+                auth_headers: HashMap::new(),
                 crop_box: None,
-                has_fullres_resolver: false,
+                has_fullres_resolver: true,
+                needs_login_hint: false,
                 deep_scanned: false,
                 used_auth_profile: false,
                 domain_rule_active: false,
@@ -703,8 +712,10 @@ impl LnkScanState {
                 raw_html: String::new(),
                 visual_blocks: Vec::new(),
                 cookies: Vec::new(),
+                auth_headers: HashMap::new(),
                 crop_box: None,
                 has_fullres_resolver: false,
+                needs_login_hint: false,
                 deep_scanned: false,
                 used_auth_profile: false,
                 domain_rule_active: false,
@@ -728,9 +739,11 @@ impl LnkScanState {
             domain_rule.as_ref(),
         );
 
-        // Auto CDP fallback if static HTML looks blocked / SPA shell ("Sorry, something went wrong", Cloudflare, <20 words & 0 photos)
-        let looks_blocked = is_blocked_or_empty_page(&entry, &html_text);
-        if looks_blocked && !is_local_host(&final_host) {
+        // Auto CDP upgrade: runs automatically for blocked pages, SPA shells (Vue/React/Next/PikPak),
+        // or pages with lazy-loaded/missing images — integrated into the single basic Scan button!
+        let needs_js = is_blocked_or_empty_page(&entry, &html_text)
+            || looks_like_spa_or_lazy_gallery(&entry, &html_text);
+        if needs_js {
             if let Ok(cdp_entry) = self
                 .scan_via_cdp(
                     &token,
@@ -741,7 +754,7 @@ impl LnkScanState {
                     preferred_browser,
                     cookies_file,
                     max_images,
-                    drill_down,
+                    eff_drill,
                     domain_rule.as_ref(),
                 )
                 .await
@@ -789,9 +802,12 @@ impl LnkScanState {
         let mut entry =
             extract_from_html(token, parsed, host, &deep.html, max_images, domain_rule);
         entry.deep_scanned = true;
-        entry.used_auth_profile = has_saved_prof;
+        entry.used_auth_profile = has_saved_prof || deep.auth_detected;
         entry.cookies = deep.cookies;
-        entry.has_fullres_resolver = drill_down || !deep.api_images.is_empty();
+        entry.auth_headers = deep.auth_headers;
+        let fullres_resolved_count = deep.fullres_resolved_count;
+        let has_thumb_only = deep.has_thumbnail_only_items;
+        let auth_detected = deep.auth_detected;
         if !deep.title.trim().is_empty() && deep.title.trim().to_lowercase() != "error" {
             entry.title = deep.title;
         }
@@ -959,6 +975,17 @@ impl LnkScanState {
                 .map(|p| p.url.clone())
                 .unwrap_or_default();
         }
+        entry.has_fullres_resolver = fullres_resolved_count > 0
+            || (!has_thumb_only
+                && !entry.photos.is_empty()
+                && entry.photos.iter().any(|p| p.width >= 1000 || p.height >= 1000));
+        entry.needs_login_hint = compute_needs_login_hint(
+            host,
+            raw_url,
+            &entry.photos,
+            auth_detected,
+            has_thumb_only,
+        );
         Ok(entry)
     }
 
@@ -1688,7 +1715,99 @@ pub fn is_video_platform_url(host: &str, url: &str) -> bool {
 
 fn is_js_heavy_or_blocked_host(host: &str) -> bool {
     let h = host.to_lowercase();
-    h.contains("pikpak") || h.contains("facebook.com") || h.contains("instagram.com")
+    [
+        "pikpak",
+        "facebook.com",
+        "instagram.com",
+        "pixiv.net",
+        "pinterest.com",
+        "drive.google.com",
+        "photos.google.com",
+        "x.com",
+        "twitter.com",
+        "kemono.",
+        "artstation.com",
+        "deviantart.com",
+        "weibo.com",
+        "threads.net",
+    ]
+    .iter()
+    .any(|dom| h.contains(dom))
+}
+
+fn is_login_gated_image_host(host: &str) -> bool {
+    let h = host.to_lowercase();
+    [
+        "pikpak",
+        "facebook.com",
+        "instagram.com",
+        "pixiv.net",
+        "drive.google.com",
+        "photos.google.com",
+        "x.com",
+        "twitter.com",
+        "pinterest.com",
+        "patreon.com",
+        "fanbox.cc",
+    ]
+    .iter()
+    .any(|dom| h.contains(dom))
+}
+
+pub(crate) fn compute_needs_login_hint(
+    host: &str,
+    url: &str,
+    photos: &[LnkPhotoItem],
+    auth_detected: bool,
+    has_thumbnail_only: bool,
+) -> bool {
+    // 1. API returned only thumbnails (e.g. PikPak `share/detail` without resolved `web_content_link`)
+    if has_thumbnail_only {
+        return true;
+    }
+    if auth_detected {
+        return false;
+    }
+    // 2. Known login-gated site without detected session token/cookie
+    if is_login_gated_image_host(host) || url.to_lowercase().contains("/pikpak/") {
+        return true;
+    }
+    // 3. Page returned only low-resolution photos (< 720px on longest side) when dimensions are known
+    if !photos.is_empty() {
+        let mut known_any = false;
+        let mut max_dim = 0u32;
+        for p in photos {
+            let d = p.width.max(p.height);
+            if d > 0 {
+                known_any = true;
+                max_dim = max_dim.max(d);
+            }
+        }
+        if known_any && max_dim < 720 {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_spa_or_lazy_gallery(entry: &ScannedEntry, raw_html: &str) -> bool {
+    let hl = raw_html.to_lowercase();
+    // Explicit SPA / cloud-drive API fetch shell (e.g. PikPak, React/Vue/Next gallery)
+    if hl.contains("/drive/v1/")
+        || hl.contains("el-scrollbar__wrap")
+        || (hl.contains("window.__next_data__") && entry.photos.len() < 3)
+        || ((hl.contains("id=\"app\"") || hl.contains("id=\"root\"")) && entry.article.is_none() && entry.photos.len() < 3)
+    {
+        return true;
+    }
+    // Heavy lazy-loading page where static HTML didn't yield enough images
+    if !is_local_host(&entry.host)
+        && entry.photos.len() < 2
+        && (hl.contains("data-original=") || hl.contains("data-lazy-src=") || hl.contains("infinite-scroll"))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_local_host(host: &str) -> bool {
@@ -2315,6 +2434,7 @@ pub(crate) fn extract_from_html(
     };
     let description = if !og_desc.is_empty() { og_desc } else { excerpt };
 
+    let needs_login_hint = compute_needs_login_hint(host, base_url.as_str(), &photos, false, false);
     ScannedEntry {
         token: token.to_string(),
         url: base_url.to_string(),
@@ -2340,6 +2460,7 @@ pub(crate) fn extract_from_html(
         raw_html: html_text.to_string(),
         visual_blocks: Vec::new(),
         cookies: Vec::new(),
+        auth_headers: HashMap::new(),
         crop_box: domain_rule
             .and_then(|r| r.get("crop_box"))
             .and_then(|v| v.as_array())
@@ -2353,6 +2474,7 @@ pub(crate) fn extract_from_html(
                 ]
             }),
         has_fullres_resolver: false,
+        needs_login_hint,
         deep_scanned: false,
         used_auth_profile: false,
         domain_rule_active: rule_applied,
@@ -2465,7 +2587,8 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
         "videos": e.videos,
         "deep_scanned": e.deep_scanned,
         "used_auth_profile": e.used_auth_profile,
-        "has_fullres_resolver": e.has_fullres_resolver || e.deep_scanned,
+        "has_fullres_resolver": e.has_fullres_resolver,
+        "needs_login_hint": e.needs_login_hint,
         "domain_rule_active": e.domain_rule_active,
         "article": e.article.as_ref().map(|a| json!({
             "title": a.title,
@@ -3143,6 +3266,13 @@ fn build_auth_status_json(st: &AppState, browser_override: Option<&str>) -> Valu
         });
     let chosen = req_b
         .and_then(|wanted| browsers.iter().find(|b| b.0 == wanted))
+        .or_else(|| {
+            // When auto, prioritize whichever installed browser already has a saved login profile
+            browsers.iter().find(|b| {
+                let d = paths().data_dir.join(format!("lnkscan_profile_{}", b.0));
+                d.is_dir() && get_dir_size_bytes(&d) > 4096
+            })
+        })
         .or_else(|| browsers.first());
     let (sel_id, sel_name, browser_available) = match chosen {
         Some((id, name, _)) => (*id, *name, true),

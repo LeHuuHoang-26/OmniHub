@@ -59,6 +59,23 @@ New-Item -ItemType Directory -Force -Path $StageCore, "$StageCore\data", "$Stage
 
 Write-Host "[2/5] Dang chuan bi goi Core sach..." -ForegroundColor Cyan
 Copy-Item -Force $ExeSrc (Join-Path $StageCore "OmniHub.exe")
+
+# Bundle WebView2Loader.dll alongside OmniHub.exe (required when compiled with x86_64-pc-windows-gnu)
+$WebView2Dll = Get-ChildItem -Path (Join-Path $Root "target\release\build") -Recurse -File -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Directory.Name -eq "x64" -and $_.FullName -like "*webview2-com-sys*" } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $WebView2Dll) {
+    $WebView2Dll = Get-ChildItem -Path (Join-Path $env:USERPROFILE ".cargo\registry\src") -Recurse -File -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq "x64" -and $_.FullName -like "*webview2-com-sys*" } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+}
+if (-not $WebView2Dll) {
+    throw "Khong tim thay WebView2Loader.dll (x64) de dong goi kem OmniHub.exe."
+}
+Copy-Item -Force $WebView2Dll.FullName (Join-Path $StageCore "WebView2Loader.dll")
+Write-Host "      WebView2Loader.dll: $([math]::Round($WebView2Dll.Length / 1KB, 1)) KB" -ForegroundColor Green
 Copy-Item -Recurse -Force (Join-Path $Root "web") (Join-Path $StageCore "web")
 Copy-Item -Recurse -Force (Join-Path $Root "assets") (Join-Path $StageCore "assets")
 Copy-Item -Recurse -Force (Join-Path $Root "modules_static\*") (Join-Path $StageCore "modules_static\")

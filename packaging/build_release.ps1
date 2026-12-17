@@ -1,11 +1,15 @@
 <#
 .SYNOPSIS
-    Build optimized release binary (omnihub.exe) and package clean Windows Portable archives:
-      - release\OmniHub-Rust-Core-win64.zip   (ultra-lightweight core, ~10-15 MB)
-      - release\OmniHub-Rust-Full-win64.zip   (with bundled offline Vietnamese ONNX OCR pack)
+    Build optimized release binary (omnihub.exe) and package Windows Portable ZIPs + Setup EXEs:
+      - release\OmniHub-Rust-Core-Setup-win64.exe  (Inno Setup installer, Core)
+      - release\OmniHub-Rust-Full-Setup-win64.exe  (Inno Setup installer, Full + offline OCR)
+      - release\OmniHub-Rust-Core-win64.zip        (Portable ZIP, Core)
+      - release\OmniHub-Rust-Full-win64.zip        (Portable ZIP, Full + offline OCR)
 #>
 param(
-    [switch]$SkipZip
+    [switch]$SkipZip,
+    [switch]$SkipSetup,
+    [switch]$SkipCargo
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,9 +17,34 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $Root
 $env:PATH = "$env:USERPROFILE\.cargo\bin;D:\Anothers\msys2\ucrt64\bin;$env:PATH"
 
-Write-Host "[1/4] Dang bien dich cargo build --release (LTO + strip)..." -ForegroundColor Cyan
-cargo build --release
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+function Find-Iscc {
+    $cands = @(
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+    )
+    foreach ($c in $cands) {
+        if (Test-Path $c) { return $c }
+    }
+    $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+$AppVersion = "2.0.0"
+$CargoToml = Join-Path $Root "Cargo.toml"
+if (Test-Path $CargoToml) {
+    $verMatch = Select-String -Path $CargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if ($verMatch) { $AppVersion = $verMatch.Matches[0].Groups[1].Value }
+}
+
+if (-not $SkipCargo) {
+    Write-Host "[1/5] Dang bien dich cargo build --release (LTO + strip)..." -ForegroundColor Cyan
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    Write-Host "[1/5] Bo qua cargo build (--SkipCargo), dung binary release san co..." -ForegroundColor Yellow
+}
 
 $ExeSrc = Join-Path $Root "target\release\omnihub.exe"
 if (-not (Test-Path $ExeSrc)) {
@@ -29,7 +58,7 @@ if (Test-Path $StageBase) { Remove-Item -Recurse -Force $StageBase }
 $StageCore = Join-Path $StageBase "OmniHub-Rust"
 New-Item -ItemType Directory -Force -Path $StageCore, "$StageCore\data", "$StageCore\bin", "$StageCore\models", "$StageCore\modules_static" | Out-Null
 
-Write-Host "[2/4] Dang chuan bi goi Core sach..." -ForegroundColor Cyan
+Write-Host "[2/5] Dang chuan bi goi Core sach..." -ForegroundColor Cyan
 Copy-Item -Force $ExeSrc (Join-Path $StageCore "OmniHub.exe")
 Copy-Item -Recurse -Force (Join-Path $Root "web") (Join-Path $StageCore "web")
 Copy-Item -Recurse -Force (Join-Path $Root "assets") (Join-Path $StageCore "assets")
@@ -64,7 +93,7 @@ $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
 if (-not $SkipZip) {
-    Write-Host "[3/4] Dang nen release\OmniHub-Rust-Core-win64.zip..." -ForegroundColor Cyan
+    Write-Host "[3/5] Dang nen release\OmniHub-Rust-Core-win64.zip..." -ForegroundColor Cyan
     $CoreZip = Join-Path $ReleaseDir "OmniHub-Rust-Core-win64.zip"
     if (Test-Path $CoreZip) { Remove-Item -Force $CoreZip }
     Compress-Archive -Path $StageCore -DestinationPath $CoreZip -CompressionLevel Optimal
@@ -75,9 +104,10 @@ if (-not $SkipZip) {
 # Build Full edition if onnxruntime.dll + viesvtr_v7.onnx are present in repo bin/ & models/
 $OrtDll = Join-Path $Root "bin\onnxruntime.dll"
 $VietOnnx = Join-Path $Root "models\viesvtr_v7.onnx"
-if ((Test-Path $OrtDll) -and (Test-Path $VietOnnx)) {
-    Write-Host "[4/4] Dang tao goi Full kem OCR tieng Viet offline (ONNX + VieSVTR)..." -ForegroundColor Cyan
-    $StageFull = Join-Path $StageBase "OmniHub-Rust-Full"
+$HasFull = (Test-Path $OrtDll) -and (Test-Path $VietOnnx)
+$StageFull = Join-Path $StageBase "OmniHub-Rust-Full"
+if ($HasFull) {
+    Write-Host "[4/5] Dang tao goi Full kem OCR tieng Viet offline (ONNX + VieSVTR)..." -ForegroundColor Cyan
     Copy-Item -Recurse -Force $StageCore $StageFull
     Copy-Item -Force $OrtDll (Join-Path $StageFull "bin\onnxruntime.dll")
     Copy-Item -Force $VietOnnx (Join-Path $StageFull "models\viesvtr_v7.onnx")
@@ -86,7 +116,7 @@ if ((Test-Path $OrtDll) -and (Test-Path $VietOnnx)) {
         if (Test-Path $DistFull) { Remove-Item -Recurse -Force $DistFull -ErrorAction Stop }
         Copy-Item -Recurse -Force $StageFull $DistFull
     } catch {
-        Write-Host "      [Canh bao] dist\OmniHub-Rust-Full dang duoc mo, bo qua ghi de dist nhung van dong goi ZIP sach." -ForegroundColor Yellow
+        Write-Host "      [Canh bao] dist\OmniHub-Rust-Full dang duoc mo, bo qua ghi de dist nhung van dong goi ZIP/Setup sach." -ForegroundColor Yellow
     }
     if (-not $SkipZip) {
         $FullZip = Join-Path $ReleaseDir "OmniHub-Rust-Full-win64.zip"
@@ -94,6 +124,29 @@ if ((Test-Path $OrtDll) -and (Test-Path $VietOnnx)) {
         Compress-Archive -Path $StageFull -DestinationPath $FullZip -CompressionLevel Optimal
         $FullMb = [math]::Round((Get-Item $FullZip).Length / 1MB, 1)
         Write-Host "      Full ZIP: $FullZip ($FullMb MB)" -ForegroundColor Green
+    }
+}
+
+if (-not $SkipSetup) {
+    $Iscc = Find-Iscc
+    $IssScript = Join-Path $PSScriptRoot "omnihub_setup.iss"
+    if ($Iscc -and (Test-Path $IssScript)) {
+        Write-Host "[5/5] Dang dong goi file cai dat Setup (.exe) bang Inno Setup 6..." -ForegroundColor Cyan
+        & $Iscc "/Q" "/DEdition=Core" "/DAppVersion=$AppVersion" "/DSourceDir=$StageCore" "/DOutputDir=$ReleaseDir" "/DOutputName=OmniHub-Rust-Core-Setup-win64" $IssScript
+        if ($LASTEXITCODE -ne 0) { throw "ISCC Core Setup build that bai ($LASTEXITCODE)" }
+        $CoreSetup = Join-Path $ReleaseDir "OmniHub-Rust-Core-Setup-win64.exe"
+        $CoreSetupMb = [math]::Round((Get-Item $CoreSetup).Length / 1MB, 1)
+        Write-Host "      Core Setup: $CoreSetup ($CoreSetupMb MB)" -ForegroundColor Green
+
+        if ($HasFull) {
+            & $Iscc "/Q" "/DEdition=Full" "/DAppVersion=$AppVersion" "/DSourceDir=$StageFull" "/DOutputDir=$ReleaseDir" "/DOutputName=OmniHub-Rust-Full-Setup-win64" $IssScript
+            if ($LASTEXITCODE -ne 0) { throw "ISCC Full Setup build that bai ($LASTEXITCODE)" }
+            $FullSetup = Join-Path $ReleaseDir "OmniHub-Rust-Full-Setup-win64.exe"
+            $FullSetupMb = [math]::Round((Get-Item $FullSetup).Length / 1MB, 1)
+            Write-Host "      Full Setup: $FullSetup ($FullSetupMb MB)" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "[5/5] Khong tim thay Inno Setup 6 (ISCC.exe), bo qua build Setup .exe." -ForegroundColor Yellow
     }
 }
 

@@ -1,6 +1,6 @@
 import { SCALE_STEPS, state, $, $$, api, showToast, esc } from "./core.js?v=3";
 import { computeWeek1MondayIso, computeSemesterSnapshot } from "./semester_time.js?v=3";
-import { computeFitRowHeight, startLiveClock, renderTimetable, initTimetable } from "./timetable.js?v=3";
+import { computeFitRowHeight, startLiveClock, renderTimetable, initTimetable } from "./timetable.js?v=4";
 
 const viewModules = {};
 const viewPromises = {};

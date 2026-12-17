@@ -229,7 +229,7 @@ export function renderTimetable() {
 
   const weekSel = $("#weekSelect");
   weekSel.innerHTML =
-    `<option value="0" ${state.selectedWeek === 0 ? "selected" : ""}>Chọn tuần...</option>` +
+    `<option value="0" ${state.selectedWeek === 0 ? "selected" : ""}>Chọn tuần</option>` +
     weeks
       .map((w) => {
         const isBreakWeek = snap.courseWeeks.length > 0 && !snap.courseWeeks.includes(w);

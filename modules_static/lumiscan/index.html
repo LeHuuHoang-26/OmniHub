@@ -13,7 +13,7 @@
     } catch (_e) {}
   </script>
   <link rel="stylesheet" href="/static/tokens.css?v=1" />
-  <link rel="stylesheet" href="/modules/lumiscan/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/modules/lumiscan/static/styles.css?v=16" />
 </head>
 <body>
   <div class="app-shell">
@@ -79,8 +79,8 @@
               <span id="nowStatusPill" class="now-status-pill hidden"></span>
             </div>
             <div class="action-group">
-              <button id="btnQuickCapture" class="btn btn-primary btn-sm">+ Capture ảnh</button>
-              <button id="btnQuickExcel" class="btn btn-secondary btn-sm">+ Nhập Excel</button>
+              <button id="btnQuickCapture" class="btn btn-primary btn-sm">Capture ảnh</button>
+              <button id="btnQuickExcel" class="btn btn-secondary btn-sm">Nhập Excel</button>
               <button id="btnAskAiModal" class="btn btn-secondary btn-sm">&#10024; Hỏi AI</button>
               <button id="btnExportPng" class="btn btn-secondary btn-sm">PNG</button>
               <button id="btnExportIcs" class="btn btn-secondary btn-sm">.ICS</button>
@@ -109,10 +109,10 @@
             </svg>
           </div>
           <h2>Chưa có môn học nào trong lịch</h2>
-          <div class="empty-actions">
-            <button id="btnEmptyGoCapture" class="btn btn-primary">Capture / Quét ảnh</button>
-            <button id="btnEmptyGoExcel" class="btn btn-secondary">Nhập file Excel</button>
-            <button id="btnEmptyAddManual" class="btn btn-ghost">+ Thêm môn thủ công</button>
+          <div class="empty-actions empty-actions-tiered">
+            <button id="btnEmptyGoCapture" class="btn btn-primary empty-tier-1">Capture / Quét ảnh</button>
+            <button id="btnEmptyGoExcel" class="btn btn-secondary empty-tier-2">Nhập file Excel</button>
+            <button id="btnEmptyAddManual" class="btn btn-ghost empty-tier-3">Thêm môn thủ công</button>
           </div>
         </div>
 
@@ -644,6 +644,6 @@
   <!-- Toast -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script type="module" src="/modules/lumiscan/static/js/main.js?v=4"></script>
+  <script type="module" src="/modules/lumiscan/static/js/main.js?v=5"></script>
 </body>
 </html>

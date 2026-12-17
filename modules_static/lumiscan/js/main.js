@@ -19,7 +19,7 @@ const VIEW_LOADERS = {
     return mod.initCourses(ctx);
   },
   settings: async () => {
-    const mod = await import("./settings.js?v=3");
+    const mod = await import("./settings.js?v=4");
     return mod.initSettings(ctx);
   },
 };

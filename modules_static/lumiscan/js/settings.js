@@ -157,7 +157,9 @@ export function initSettings(ctx) {
   $("#btnTestNotify")?.addEventListener("click", async () => {
     try {
       const res = await api().test_notify();
-      showToast(res?.ok ? "Đã gửi thông báo Windows!" : "Đã kiểm tra nhắc lịch (chạy qua System Tray).", res?.ok ? "success" : "info");
+      const sent = res?.sent !== false && Boolean(res?.ok);
+      const text = res?.message || (sent ? "Đã gửi thông báo Windows!" : "Không gửi được thông báo Windows.");
+      showToast(text, sent ? "success" : "warning");
     } catch (err) {
       showToast(`Lỗi thử thông báo: ${(err && err.message) || err}`, "error");
     }

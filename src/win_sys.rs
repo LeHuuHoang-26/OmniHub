@@ -17,8 +17,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_INFORMATION,
@@ -362,32 +362,154 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(Vec<String>, String)> {
     Some((mods, key))
 }
 
-/// Send a native Windows toast notification (hidden PowerShell WinRT, non-blocking).
+pub const TOAST_APP_ID: &str = "OmniHub.Desktop.Rust";
+
+/// Ensure `HKCU\Software\Classes\AppUserModelId\OmniHub.Desktop.Rust` is registered with
+/// OmniHub's display name and PNG logo so Windows 10/11 WinRT Toast notifications work
+/// out-of-the-box on any portable install (no Admin / no MSIX required).
+pub fn ensure_toast_aumid_registered(icon_path: &Path) {
+    let subkey = to_wide(&format!("Software\\Classes\\AppUserModelId\\{}", TOAST_APP_ID));
+    let mut hkey: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+    unsafe {
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            return;
+        }
+        let set_sz = |k: &str, v: &str| {
+            let wk = to_wide(k);
+            let wv = to_wide(v);
+            let _ = RegSetValueExW(
+                hkey,
+                wk.as_ptr(),
+                0,
+                REG_SZ,
+                wv.as_ptr() as *const u8,
+                (wv.len() * 2) as u32,
+            );
+        };
+        set_sz("DisplayName", "OmniHub");
+        set_sz("IconBackgroundColor", "0");
+        if icon_path.is_file() {
+            set_sz("IconUri", &icon_path.to_string_lossy());
+        }
+        RegCloseKey(hkey);
+    }
+}
+
+/// Send a native Windows 10/11 toast notification with lossless UTF-16LE Vietnamese text,
+/// OmniHub logo, and automatic WinForms NotifyIcon balloon fallback.
 pub fn send_windows_toast(title: &str, message: &str) -> bool {
+    use base64::Engine;
     use std::os::windows::process::CommandExt;
-    let esc = |s: &str| {
+
+    let assets = &crate::paths::paths().assets_dir;
+    let png_path = assets.join("omnihub.png");
+    let ico_path = assets.join("omnihub.ico");
+    let icon_for_reg = if png_path.is_file() {
+        png_path.as_path()
+    } else {
+        ico_path.as_path()
+    };
+    ensure_toast_aumid_registered(icon_for_reg);
+
+    let esc_xml = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
             .replace('"', "&quot;")
-            .replace('\'', "''")
+            .replace('\'', "&apos;")
     };
-    let t = esc(title);
-    let m = esc(message);
-    let ps = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
-         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-         $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>'); \
-         $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OmniHub.Desktop.Suite').Show($toast);",
-        t, m
+    let esc_ps = |s: &str| s.replace('\'', "''");
+
+    let t_xml = esc_xml(title);
+    let m_xml = esc_xml(message);
+    let t_ps = esc_ps(title);
+    let m_ps = esc_ps(message);
+    let ico_ps = esc_ps(&ico_path.to_string_lossy());
+    let app_logo_xml = if png_path.is_file() {
+        format!(
+            "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\" />",
+            esc_xml(&png_path.to_string_lossy())
+        )
+    } else {
+        String::new()
+    };
+
+    let toast_xml = format!(
+        "<toast><visual><binding template=\"ToastGeneric\">{app_logo}<text>{t}</text><text>{m}</text></binding></visual></toast>",
+        app_logo = app_logo_xml,
+        t = t_xml,
+        m = m_xml
     );
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+
+    let ps = format!(
+        r#"$ErrorActionPreference = 'Stop'
+try {{
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $xml.LoadXml('{xml}')
+    $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{aumid}').Show($toast)
+    Write-Output 'TOAST_OK'
+}} catch {{
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $n = New-Object System.Windows.Forms.NotifyIcon
+    if (Test-Path -LiteralPath '{ico}') {{
+        $n.Icon = New-Object System.Drawing.Icon('{ico}')
+    }} else {{
+        $n.Icon = [System.Drawing.SystemIcons]::Information
+    }}
+    $n.BalloonTipTitle = '{tps}'
+    $n.BalloonTipText = '{mps}'
+    $n.Visible = $true
+    $n.ShowBalloonTip(6000)
+    Start-Sleep -Milliseconds 1200
+    $n.Dispose()
+    Write-Output 'BALLOON_OK'
+}}"#,
+        xml = esc_ps(&toast_xml),
+        aumid = TOAST_APP_ID,
+        ico = ico_ps,
+        tps = t_ps,
+        mps = m_ps,
+    );
+
+    // Encode UTF-16LE Base64 for PowerShell `-EncodedCommand` so Vietnamese diacritics are 100% lossless
+    let utf16_bytes: Vec<u8> = ps
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16_bytes);
+
+    match Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            out.status.success() && (stdout.contains("TOAST_OK") || stdout.contains("BALLOON_OK"))
+        }
+        Err(_) => false,
+    }
 }
 
 /// Launch a lightweight native Windows Forms screen-region capture overlay and return the PNG path.

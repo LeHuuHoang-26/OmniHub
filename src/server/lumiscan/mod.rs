@@ -676,8 +676,12 @@ async fn settings_reset_periods(State(st): State<AppState>) -> Json<Value> {
 
 async fn notify_test(State(st): State<AppState>) -> Json<Value> {
     let app_state = st.lumiscan.get_app_state();
-    let has_next = app_state["time_info"]["next_session"].is_object();
-    if has_next {
+    let has_next = app_state["time_info"]["can_evaluate_today"]
+        .as_bool()
+        .unwrap_or(false)
+        && app_state["time_info"]["next_session"].is_object();
+
+    let (title, msg) = if has_next {
         let name = app_state["time_info"]["next_session"]["course_name"]
             .as_str()
             .unwrap_or("Môn học");
@@ -688,21 +692,41 @@ async fn notify_test(State(st): State<AppState>) -> Json<Value> {
         let st_t = app_state["time_info"]["next_session"]["start_time"]
             .as_str()
             .unwrap_or("");
-        let msg = format!(
-            "Sắp tới: {}{} lúc {}",
-            name,
-            if room.is_empty() { String::new() } else { format!(" · Phòng {}", room) },
-            st_t
-        );
-        let sent = crate::win_sys::send_windows_toast("LumiScan · Nhắc lịch học", &msg);
-        Json(json!({ "ok": true, "sent": sent, "message": msg }))
+        (
+            "LumiScan · Sắp vào học".to_string(),
+            format!(
+                "Sắp tới: {}{} lúc {}",
+                name,
+                if room.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · Phòng {}", room)
+                },
+                st_t
+            ),
+        )
     } else {
-        Json(json!({
-            "ok": true,
-            "sent": false,
-            "message": "Hôm nay không có lịch học sắp tới (thông báo chỉ gửi khi có lịch)."
-        }))
-    }
+        (
+            "LumiScan · Thử thông báo".to_string(),
+            "Thông báo Windows đã hoạt động! (Hôm nay không có lịch học — hệ thống sẽ chỉ tự nhắc khi có tiết.)".to_string(),
+        )
+    };
+
+    let t_clone = title.clone();
+    let m_clone = msg.clone();
+    let sent = tokio::task::spawn_blocking(move || crate::win_sys::send_windows_toast(&t_clone, &m_clone))
+        .await
+        .unwrap_or(false);
+
+    Json(json!({
+        "ok": sent,
+        "sent": sent,
+        "message": if sent {
+            msg
+        } else {
+            "Không gửi được thông báo Windows. Hãy kiểm tra cài đặt Notifications (Do Not Disturb) trong Windows Settings.".to_string()
+        }
+    }))
 }
 
 async fn export_profile(

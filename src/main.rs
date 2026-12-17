@@ -159,7 +159,11 @@ fn main() {
                     wd_state.log_info("omnihub.watchdog", "Unloaded idle Local AI llama-server");
                 }
                 for (title, msg) in wd_state.lumiscan.check_due_notifications() {
-                    crate::win_sys::send_windows_toast(&title, &msg);
+                    let t_c = title.clone();
+                    let m_c = msg.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::win_sys::send_windows_toast(&t_c, &m_c);
+                    });
                     wd_state.log_info("omnihub.lumiscan.notifier", &msg);
                 }
             }

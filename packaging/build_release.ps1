@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-    Build optimized release binary (omnihub.exe) and package Windows Portable ZIPs + Setup EXEs:
-      - release\OmniHub-Rust-Core-Setup-win64.exe  (Inno Setup installer, Core)
-      - release\OmniHub-Rust-Full-Setup-win64.exe  (Inno Setup installer, Full + offline OCR)
-      - release\OmniHub-Rust-Core-win64.zip        (Portable ZIP, Core)
-      - release\OmniHub-Rust-Full-win64.zip        (Portable ZIP, Full + offline OCR)
+    Build optimized release binary (omnihub.exe) and package Windows Unified Setup EXE + Portable ZIPs:
+      - release\OmniHub-Setup-win64.exe        (Unified Inno Setup: Core / Full + online AI & Video packs)
+      - release\OmniHub-Rust-Core-win64.zip    (Portable ZIP, Core)
+      - release\OmniHub-Rust-Full-win64.zip    (Portable ZIP, Full + offline OCR)
 #>
 param(
     [switch]$SkipZip,
@@ -130,23 +129,17 @@ if ($HasFull) {
 if (-not $SkipSetup) {
     $Iscc = Find-Iscc
     $IssScript = Join-Path $PSScriptRoot "omnihub_setup.iss"
-    if ($Iscc -and (Test-Path $IssScript)) {
-        Write-Host "[5/5] Dang dong goi file cai dat Setup (.exe) bang Inno Setup 6..." -ForegroundColor Cyan
-        & $Iscc "/Q" "/DEdition=Core" "/DAppVersion=$AppVersion" "/DSourceDir=$StageCore" "/DOutputDir=$ReleaseDir" "/DOutputName=OmniHub-Rust-Core-Setup-win64" $IssScript
-        if ($LASTEXITCODE -ne 0) { throw "ISCC Core Setup build that bai ($LASTEXITCODE)" }
-        $CoreSetup = Join-Path $ReleaseDir "OmniHub-Rust-Core-Setup-win64.exe"
-        $CoreSetupMb = [math]::Round((Get-Item $CoreSetup).Length / 1MB, 1)
-        Write-Host "      Core Setup: $CoreSetup ($CoreSetupMb MB)" -ForegroundColor Green
-
-        if ($HasFull) {
-            & $Iscc "/Q" "/DEdition=Full" "/DAppVersion=$AppVersion" "/DSourceDir=$StageFull" "/DOutputDir=$ReleaseDir" "/DOutputName=OmniHub-Rust-Full-Setup-win64" $IssScript
-            if ($LASTEXITCODE -ne 0) { throw "ISCC Full Setup build that bai ($LASTEXITCODE)" }
-            $FullSetup = Join-Path $ReleaseDir "OmniHub-Rust-Full-Setup-win64.exe"
-            $FullSetupMb = [math]::Round((Get-Item $FullSetup).Length / 1MB, 1)
-            Write-Host "      Full Setup: $FullSetup ($FullSetupMb MB)" -ForegroundColor Green
-        }
+    if ($Iscc -and (Test-Path $IssScript) -and $HasFull) {
+        Write-Host "[5/5] Dang dong goi bo cai dat gop OmniHub-Setup-win64.exe (Core / Full / AI online)..." -ForegroundColor Cyan
+        # Clean up legacy split setup files if present
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ReleaseDir "OmniHub-Rust-Core-Setup-win64.exe"), (Join-Path $ReleaseDir "OmniHub-Rust-Full-Setup-win64.exe")
+        & $Iscc "/Q" "/DAppVersion=$AppVersion" "/DSourceDir=$StageFull" "/DOutputDir=$ReleaseDir" "/DOutputName=OmniHub-Setup-win64" $IssScript
+        if ($LASTEXITCODE -ne 0) { throw "ISCC Unified Setup build that bai ($LASTEXITCODE)" }
+        $UniSetup = Join-Path $ReleaseDir "OmniHub-Setup-win64.exe"
+        $UniMb = [math]::Round((Get-Item $UniSetup).Length / 1MB, 1)
+        Write-Host "      Unified Setup: $UniSetup ($UniMb MB)" -ForegroundColor Green
     } else {
-        Write-Host "[5/5] Khong tim thay Inno Setup 6 (ISCC.exe), bo qua build Setup .exe." -ForegroundColor Yellow
+        Write-Host "[5/5] Khong tim thay Inno Setup 6 (ISCC.exe) hoac thieu goi Full, bo qua build Setup .exe." -ForegroundColor Yellow
     }
 }
 

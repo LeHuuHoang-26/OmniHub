@@ -1,0 +1,18 @@
+# OmniHub-Rust — Exclude builds, runtime data, models & secrets
+target/
+dist/
+release/
+data/
+bin/
+models/
+*.log
+*.log.*
+*.session
+*.tmp
+.env
+.env.*
+cookies.txt
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

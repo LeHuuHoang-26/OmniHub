@@ -1,0 +1,70 @@
+[package]
+name = "omnihub"
+version = "2.0.0"
+edition = "2021"
+description = "OmniHub Desktop Suite — Native Rust + Tauri/Wry WebView2"
+
+[dependencies]
+# Async runtime & HTTP server (Axum)
+tokio = { version = "1.43", features = ["full"] }
+axum = { version = "0.8", features = ["multipart", "macros"] }
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+futures-util = "0.3"
+async-stream = "0.3"
+bytes = "1.9"
+
+# Serialization, Regex, Time, URL, UUID
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2.5"
+uuid = { version = "1.12", features = ["v4"] }
+base64 = "0.22"
+md5 = "0.7"
+unicode-normalization = "0.1"
+
+# HTTP client & HTML scraping (pure Rust TLS — zero OpenSSL build dependency)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "cookies", "gzip", "brotli", "deflate"] }
+scraper = "0.22"
+
+# Image processing, Excel, ZIP, ONNX Runtime (dynamic load)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+calamine = "0.40"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
+ndarray = "0.17"
+
+# Native Tauri v2 desktop stack (WebView2, Windowing, System Tray, Global Hotkey, File Dialog)
+tao = "0.32"
+wry = "0.50"
+tray-icon = "0.20"
+global-hotkey = "0.6"
+rfd = "0.15"
+
+# System telemetry & native Win32 APIs (JobObject, EmptyWorkingSet, Registry, Mutex)
+sysinfo = "0.33"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+] }
+
+# Native Rust Telegram MTProto client
+grammers-client = "0.7"
+grammers-session = "0.7"
+grammers-mtsender = "0.7"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniHub</title>
+  <script>
+    try {
+      if (!document.documentElement.hasAttribute("data-theme-server")) {
+        var _t = localStorage.getItem("omnihub_theme");
+        if (_t === "dark" || _t === "light") document.documentElement.setAttribute("data-theme", _t);
+      }
+    } catch (_e) {}
+  </script>
+  <link rel="stylesheet" href="/static/tokens.css?v=1" />
+  <link rel="stylesheet" href="/static/styles.css?v=30" />
+</head>
+<body>
+  <div id="hubShell" class="hub-shell" data-active-tab="lumiscan">
+    <!-- Left Navigation Rail -->
+    <aside class="hub-rail">
+      <div class="rail-brand">
+        <div class="rail-logo">
+          <svg viewBox="0 0 32 32" fill="none">
+            <rect x="2" y="2" width="28" height="28" rx="8" fill="url(#omniGrad)"/>
+            <circle cx="16" cy="8" r="2.4" fill="#FFFFFF"/>
+            <circle cx="24" cy="16" r="2.4" fill="#FFFFFF" fill-opacity="0.9"/>
+            <circle cx="16" cy="24" r="2.4" fill="#FFFFFF" fill-opacity="0.9"/>
+            <circle cx="8" cy="16" r="2.4" fill="#FFFFFF" fill-opacity="0.9"/>
+            <circle cx="16" cy="16" r="3.6" fill="#FFFDFA"/>
+            <defs>
+              <linearGradient id="omniGrad" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#F08A6C"/>
+                <stop offset="1" stop-color="#7BAAD9"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <span class="rail-title">OmniHub</span>
+      </div>
+
+      <nav class="rail-nav">
+        <button class="rail-btn active" data-tab="lumiscan">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="18" rx="3"/>
+            <path d="M3 10H21M9 4V22M15 10V22"/>
+          </svg>
+          <span>LumiScan</span>
+        </button>
+
+        <button class="rail-btn" data-tab="telegram">
+          <svg viewBox="0 0 24 24" fill="currentColor">
+            <path d="M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z"/>
+          </svg>
+          <span>Telegram</span>
+        </button>
+
+        <button class="rail-btn" data-tab="lnkscan">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+            <path d="M3 12h2M19 12h2" opacity="0.55"/>
+          </svg>
+          <span>LnkScan</span>
+        </button>
+
+        <button class="rail-btn" data-tab="extension">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-2 .9-2 2v3.8h1.5a2.5 2.5 0 0 1 0 5H2V20c0 1.1.9 2 2 2h3.8v-1.5a2.5 2.5 0 0 1 5 0V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/>
+          </svg>
+          <span>Extension</span>
+        </button>
+
+        <button class="rail-btn" data-tab="bot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="4" y="8" width="16" height="12" rx="3"/>
+            <path d="M12 4v4M9 13h.01M15 13h.01M9 17h6"/>
+          </svg>
+          <span>Bot</span>
+        </button>
+
+        <button class="rail-btn" data-tab="system">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="4" y="4" width="16" height="16" rx="2"/>
+            <rect x="9" y="9" width="6" height="6"/>
+            <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
+          </svg>
+          <span>Hệ thống</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button id="railClock" class="rail-clock" type="button" title="Thời gian hiện tại">
+          <div id="railClockDate" class="rail-clock-date">---</div>
+          <div class="rail-clock-time-row">
+            <span id="railClockHM" class="rail-clock-hm">--:--</span><span id="railClockSec" class="rail-clock-sec">:00</span>
+          </div>
+        </button>
+        <button id="railThemeBtn" class="rail-theme-btn" type="button" title="Chế độ ngày (bấm để chuyển sang đêm)" aria-label="Chế độ ngày (bấm để chuyển sang đêm)">
+          <span id="railThemeIcon" class="rail-theme-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="hub-main">
+      <div class="hub-panels">
+        <!-- Panel: LumiScan (Lazy Iframe) -->
+        <section id="panel-lumiscan" class="hub-panel active">
+          <iframe id="frameLumiscan" data-src="/modules/lumiscan/" class="hub-iframe" title="LumiScan"></iframe>
+        </section>
+        <script>
+          (function () {
+            try {
+              var _tab = new URLSearchParams(location.search).get("tab");
+              if (!_tab || _tab === "lumiscan") {
+                var _fr = document.getElementById("frameLumiscan");
+                if (_fr && !_fr.getAttribute("src")) {
+                  _fr.src = _fr.getAttribute("data-src") || "/modules/lumiscan/";
+                  window.__OMNIHUB_LUMI_PRELOADED = true;
+                }
+              }
+            } catch (_e) {}
+          })();
+        </script>
+
+        <!-- Panel: Telegram (Lazy Iframe) -->
+        <section id="panel-telegram" class="hub-panel">
+          <iframe id="frameTelegram" data-src="/modules/telegram/" class="hub-iframe" title="Telegram Media Downloader"></iframe>
+        </section>
+
+        <!-- Panel: LnkScan (Multi-Asset Universal Link Scanner) -->
+        <section id="panel-lnkscan" class="hub-panel native-panel lnk-workspace">
+          <div class="lnk-topbar">
+            <div class="bot-title-group">
+              <h1>LnkScan</h1>
+              <span class="badge">Video &middot; Ảnh &middot; Bài viết</span>
+            </div>
+            <div class="fb-btn-group">
+              <button id="lnkAuthProfileBtn" class="btn btn-secondary btn-sm" type="button" title="Đăng nhập web (PikPak, Facebook, Drive...) để quét ảnh gốc Full HD">
+                <span id="lnkAuthDot" class="dot"></span>
+                <span id="lnkAuthBtnLabel">Phiên đăng nhập</span>
+              </button>
+              <button id="lnkToggleSettingsBtn" class="btn btn-secondary btn-sm" type="button">Cài đặt</button>
+              <button id="lnkOpenFolderBtn" class="btn btn-secondary btn-sm" type="button">Mở thư mục lưu</button>
+            </div>
+          </div>
+
+          <div class="lnk-bento">
+            <!-- Left Column: URL Input + Collapsible Settings + Independent Queue -->
+            <div class="lnk-col-left">
+              <div class="card lnk-input-card">
+                <label class="field-label" for="lnkUrlInput">Dán đường dẫn cần quét (tối đa 15 link)</label>
+                <textarea id="lnkUrlInput" class="textarea lnk-url-textarea" rows="3" placeholder="Facebook, YouTube, bài báo, blog, webnovel hoặc ảnh/video trực tiếp..."></textarea>
+                <div class="lnk-deep-row">
+                  <label class="lnk-inline-opt" title="Tự mở Edge ngầm để cuộn trang SPA/Infinite Scroll và bắt JSON ảnh gốc">
+                    <input id="lnkDeepScanChk" type="checkbox" />
+                    <span>Quét sâu (cuộn trang JS)</span>
+                  </label>
+                  <label class="lnk-inline-opt" title="Đi sâu vào trang con / Lightbox của từng tấm để tìm bản gốc nét nhất">
+                    <input id="lnkDrillDownChk" type="checkbox" />
+                    <span>Mở sâu ảnh gốc</span>
+                  </label>
+                  <label class="lnk-inline-opt lnk-max-img-opt" title="Số ảnh tối đa thu thập mỗi link">
+                    <span>Tối đa:</span>
+                    <input id="lnkMaxImagesInput" type="number" class="input lnk-chap-input" min="20" max="1500" step="50" value="600" />
+                  </label>
+                </div>
+                <div class="lnk-input-actions">
+                  <select id="lnkQualitySelect" class="select lnk-quality-sel" title="Chất lượng chung cho Video và Ảnh">
+                    <option value="original">Chất lượng: Gốc / 4K (Tốt nhất)</option>
+                    <optgroup label="Giảm phân giải (nhẹ hơn)">
+                      <option value="1440p">Tối đa 2K QHD (1440p)</option>
+                      <option value="1080p">Tối đa Full HD (1080p)</option>
+                      <option value="720p">Tối đa HD (720p)</option>
+                    </optgroup>
+                    <optgroup label="Tăng nét ảnh (Upscale)">
+                      <option value="upscale_2x">Ảnh: Tăng nét 2x (Lanczos+)</option>
+                      <option value="upscale_4k">Ảnh: Tăng nét lên 4K (3840px)</option>
+                    </optgroup>
+                    <optgroup label="Âm thanh">
+                      <option value="audio">Video: Chỉ âm thanh (MP3)</option>
+                    </optgroup>
+                  </select>
+                  <div class="fb-btn-group">
+                    <button id="lnkPasteBtn" class="btn btn-ghost btn-sm" type="button">Dán</button>
+                    <button id="lnkScanBtn" class="btn btn-primary btn-sm" type="button">Quét Link</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card lnk-queue-card">
+                <div class="card-head">
+                  <h3>Hàng đợi xuất &amp; tải</h3>
+                  <button id="lnkClearDoneBtn" class="btn btn-ghost btn-sm" type="button">Dọn</button>
+                </div>
+                <div id="lnkTasksList" class="task-list lnk-queue-scroll">
+                  <div class="empty-msg">Chưa có tác vụ xuất hay tải nào.</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Column: Sticky Toolbar + Independent Scrollable Results Pane -->
+            <div class="lnk-col-right" id="lnkResultCard">
+              <div class="lnk-results-head">
+                <div class="fb-preview-head-title">
+                  <h3>Kết quả quét</h3>
+                  <span id="lnkResultCount" class="badge">0</span>
+                </div>
+                <div class="lnk-filter-bar" id="lnkFilterGroup">
+                  <button class="lnk-filter-btn active" data-filter="all" type="button">Tất cả</button>
+                  <button class="lnk-filter-btn" data-filter="video" type="button">Video</button>
+                  <button class="lnk-filter-btn" data-filter="image" type="button">Ảnh</button>
+                  <button class="lnk-filter-btn" data-filter="article" type="button">Bài viết</button>
+                </div>
+                <div class="fb-btn-group">
+                  <button id="lnkClearResultsBtn" class="btn btn-ghost btn-sm" type="button">Xóa tất cả</button>
+                </div>
+              </div>
+              <div id="lnkScanStatus" class="fb-preview-status lnk-status-bar hidden"></div>
+              <div class="lnk-results-scroll">
+                <div id="lnkResultGrid" class="lnk-result-grid">
+                  <div class="lnk-empty-hero">
+                    <div class="lnk-empty-title">Dán đường dẫn ở cột trái rồi bấm <strong>Quét Link</strong></div>
+                    <p class="lnk-empty-sub">Hỗ trợ tách tự động Video, Ảnh (tích chọn từng ảnh), Bài viết &amp; Truyện webnovel (.md, 1 ảnh dài, chuỗi ảnh cắt, chọn vùng trực tiếp trên ảnh thật).</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel: Multi-Extension Manager & Contextual Companion -->
+        <section id="panel-extension" class="hub-panel native-panel ext-workspace">
+          <div class="ext-topbar">
+            <div class="bot-title-group">
+              <h1>Quản lý Extension</h1>
+              <div class="bot-kpi-strip">
+                <span class="bot-kpi-pill"><strong id="extKpiCount">0</strong> extension</span>
+                <span class="bot-kpi-pill"><span id="extKpiCompDot" class="dot"></span><strong id="extKpiCompText">0</strong> companion chạy</span>
+                <span class="bot-kpi-pill"><strong id="extKpiJobs">0</strong> job</span>
+              </div>
+            </div>
+            <div class="header-actions">
+              <button id="compRefreshBtn" class="btn btn-secondary btn-sm" type="button">Làm mới</button>
+            </div>
+          </div>
+
+          <div class="ext-bento">
+            <div class="ext-col-left">
+              <div class="card ext-add-card">
+                <div id="extAddGrid" class="ext-add-grid">
+                  <input id="extPathInput" type="text" class="input ext-path-input" placeholder="Thư mục chứa manifest.json, tệp .json hoặc .zip..." />
+                  <button id="extPickFolderBtn" class="btn btn-ghost btn-sm hidden" type="button">Thư mục...</button>
+                  <button id="extPickFileBtn" class="btn btn-ghost btn-sm hidden" type="button">Tệp...</button>
+                  <button id="extAddBtn" class="btn btn-primary btn-sm" type="button">Thêm</button>
+                </div>
+                <div class="ext-add-sub">
+                  <input id="extNameInput" type="text" class="input" placeholder="Tên hiển thị (tùy chọn)" />
+                  <label class="bot-switch-pill" title="Sao chép vào kho dữ liệu OmniHub để dùng ổn định">
+                    <input id="extCopyChk" type="checkbox" />
+                    <span>Lưu bản sao</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="card ext-list-card">
+                <div class="card-head">
+                  <h3>Danh sách Extension</h3>
+                  <span id="extListBadge" class="badge">0</span>
+                </div>
+                <div id="extList" class="ext-list">
+                  <div class="empty-msg">Đang tải danh sách extension...</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="ext-col-right">
+              <div class="card ext-detail-card">
+                <div id="extDetailBox" class="ext-detail-box">
+                  <div class="empty-msg">Chọn một extension để xem vị trí file và thông tin chi tiết.</div>
+                </div>
+              </div>
+
+              <div id="extCompanionCard" class="card ext-companion-card hidden">
+                <div class="card-head">
+                  <h3 id="extCompTitle">Dịch vụ nền (Companion)</h3>
+                  <span id="extCompBuiltinPill" class="badge run hidden">Tích hợp :17892</span>
+                  <div id="extCompModeBar" class="ext-mode-seg" role="group" aria-label="Chế độ Companion">
+                    <button type="button" class="ext-mode-btn" data-comp-mode="none">Không dùng</button>
+                    <button type="button" class="ext-mode-btn" data-comp-mode="shared">Dùng chung :17892</button>
+                    <button type="button" class="ext-mode-btn" data-comp-mode="custom">Companion riêng</button>
+                  </div>
+                </div>
+
+                <div id="extCompNoneNote" class="ext-comp-none-note">
+                  Extension này chạy hoàn toàn trên trình duyệt, không cần dịch vụ nền.
+                </div>
+
+                <div id="extCompSharedPane" class="ext-comp-pane hidden">
+                  <div class="ext-shared-bar">
+                    <div id="compStatusDetail" class="ext-comp-meta"></div>
+                    <div class="fb-btn-group">
+                      <button id="compOpenDirBtn" class="btn btn-secondary btn-sm" type="button">Mở thư mục lưu</button>
+                      <button id="compToggleBtn" class="btn btn-primary btn-sm" type="button">Đang kiểm tra...</button>
+                    </div>
+                  </div>
+                  <div class="input-with-btn">
+                    <input id="compDirInput" type="text" class="input" placeholder="Thư mục lưu file tải từ extension..." />
+                    <button id="compPickDirBtn" class="btn btn-ghost btn-sm hidden" type="button">Chọn...</button>
+                    <button id="compSaveDirBtn" class="btn btn-secondary btn-sm" type="button">Lưu</button>
+                  </div>
+                  <div id="compJobsList" class="task-list">
+                    <div class="empty-msg">Chưa có tác vụ nào từ extension.</div>
+                  </div>
+                </div>
+
+                <div id="extCompCustomPane" class="ext-comp-pane hidden">
+                  <div id="extCustomGrid" class="ext-custom-grid">
+                    <input id="extCustomScriptInput" type="text" class="input" placeholder="Đường dẫn tệp backend (.py, .js, .bat, .ps1, .exe)..." />
+                    <button id="extPickCustomScriptBtn" class="btn btn-ghost btn-sm hidden" type="button">Chọn...</button>
+                    <button id="extCustomSaveBtn" class="btn btn-secondary btn-sm" type="button">Lưu</button>
+                  </div>
+                  <div class="ext-custom-sub">
+                    <input id="extCustomArgsInput" type="text" class="input" placeholder="Tham số dòng lệnh (tùy chọn)" />
+                    <label class="bot-switch-pill">
+                      <input id="extCustomAutoChk" type="checkbox" />
+                      <span>Tự chạy</span>
+                    </label>
+                  </div>
+                  <div class="ext-custom-runtime">
+                    <span id="extCustomStatusPill" class="bot-kpi-pill">
+                      <span id="extCustomStatusDot" class="dot"></span>
+                      <span id="extCustomStatusText">Đang nghỉ</span>
+                    </span>
+                    <div class="ext-custom-actions">
+                      <button id="extCustomStartBtn" class="btn btn-primary btn-sm" type="button">Bật</button>
+                      <button id="extCustomStopBtn" class="btn btn-danger btn-sm hidden" type="button">Tắt</button>
+                      <button id="extCustomRestartBtn" class="btn btn-secondary btn-sm hidden" type="button" title="Khởi động lại">&#8635;</button>
+                      <button id="extCustomRefreshLogBtn" class="btn btn-ghost btn-sm" type="button">Tải lại</button>
+                      <button id="extCustomClearLogBtn" class="btn btn-ghost btn-sm" type="button">Xóa log</button>
+                    </div>
+                  </div>
+                  <pre id="extCustomLogViewer" class="log-viewer ext-custom-log">(Chưa có output từ Companion riêng)</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel: Background Bot Runner (Bento Studio) -->
+        <section id="panel-bot" class="hub-panel native-panel bot-workspace">
+          <div class="bot-topbar">
+            <div class="bot-title-group">
+              <h1>Bot chạy ngầm</h1>
+              <div class="bot-kpi-strip">
+                <span class="bot-kpi-pill"><span id="botKpiDot" class="dot"></span><strong id="botKpiRunning">0</strong> đang chạy</span>
+                <span class="bot-kpi-pill"><strong id="botKpiRam">0 MB</strong> RAM</span>
+                <span class="bot-kpi-pill"><strong id="botKpiTotal">0</strong> bot</span>
+              </div>
+            </div>
+            <div class="header-actions">
+              <button id="botRefreshBtn" class="btn btn-secondary btn-sm" type="button">Làm mới</button>
+              <button id="botStopAllBtn" class="btn btn-danger btn-sm" type="button" disabled>Tắt tất cả</button>
+            </div>
+          </div>
+
+          <div class="bot-bento">
+            <div class="bot-col-left">
+              <div class="card bot-launch-card">
+                <div id="botLaunchGrid" class="bot-launch-grid">
+                  <input id="botPathInput" type="text" class="input bot-path-input" placeholder="Đường dẫn tệp bot (.py, .bat, .ps1, .js, .exe)..." />
+                  <button id="botPickFileBtn" class="btn btn-ghost btn-sm hidden" type="button">Chọn...</button>
+                  <button id="botAddStartBtn" class="btn btn-primary btn-sm" type="button">Chạy ngay</button>
+                  <input id="botNameInput" type="text" class="input" placeholder="Tên bot" />
+                  <input id="botArgsInput" type="text" class="input" placeholder="Tham số" />
+                  <label class="bot-switch-pill">
+                    <input id="botAutoStartChk" type="checkbox" />
+                    <span>Tự chạy</span>
+                  </label>
+                  <button id="botAddBtn" class="btn btn-secondary btn-sm" type="button">Lưu</button>
+                </div>
+              </div>
+
+              <div class="card bot-fleet-card">
+                <div class="card-head">
+                  <h3>Danh sách Bot</h3>
+                  <span id="botFleetBadge" class="badge">0</span>
+                </div>
+                <div id="botList" class="bot-fleet-list">
+                  <div class="empty-msg">Chưa có bot nào được thêm.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bot-col-right">
+              <div class="card bot-console-card">
+                <div class="card-head bot-console-head">
+                  <div class="bot-console-title-wrap">
+                    <span id="botConsoleDot" class="dot"></span>
+                    <h3 id="botConsoleTitle">Console</h3>
+                    <div id="botModeSwitch" class="bot-mode-switch hidden" role="tablist">
+                      <button id="botModeViewBtn" class="bot-mode-btn active" type="button" role="tab">View</button>
+                      <button id="botModeQueueBtn" class="bot-mode-btn hidden" type="button" role="tab">Hàng đợi <span id="botModeQueueCount" class="bot-mode-count">0</span></button>
+                      <button id="botModeLogBtn" class="bot-mode-btn" type="button" role="tab">Log</button>
+                    </div>
+                  </div>
+                  <div class="bot-head-actions">
+                    <button id="botMiniBtn" class="btn btn-ghost btn-sm bot-icon-pill hidden" type="button" title="Mở Mini-Player nổi">
+                      <svg class="bot-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4"/><rect x="12" y="13" width="10" height="7" rx="2"/></svg>
+                      <span>Mini</span>
+                    </button>
+                    <button id="botExpandBtn" class="btn btn-ghost btn-sm bot-icon-only hidden" type="button" title="Mở rộng toàn chiều ngang">
+                      <svg class="bot-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                    </button>
+                    <div id="botOverlayCfgWrap" class="bot-cfg-wrap hidden">
+                      <button id="botOverlayCfgBtn" class="btn btn-ghost btn-sm bot-icon-only" type="button" title="Cài đặt chạy ngầm & Phím tắt">
+                        <svg class="bot-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                      </button>
+                      <div id="botOverlayPopover" class="bot-overlay-popover hidden">
+                        <label class="bot-pop-field">
+                          <span>Khi ẩn OmniHub</span>
+                          <select id="botBgModeSelect" class="select select-sm">
+                            <option value="mini">Khung nổi (YouTube)</option>
+                            <option value="audio">Ẩn chỉ giữ tiếng</option>
+                          </select>
+                        </label>
+                        <label class="bot-pop-field">
+                          <span>Phím tắt Quick Chat</span>
+                          <input id="botHotkeyInput" class="input bot-hotkey-input" type="text" value="alt+m" title="Ví dụ: alt+m, ctrl+alt+m" />
+                        </label>
+                      </div>
+                    </div>
+                    <select id="botLogSelect" class="select select-sm"></select>
+                    <button id="botRefreshLogBtn" class="btn btn-ghost btn-sm" type="button">Tải lại</button>
+                    <button id="botClearLogBtn" class="btn btn-ghost btn-sm" type="button">Xóa</button>
+                  </div>
+                </div>
+                <div id="botViewWrap" class="bot-view-wrap hidden"></div>
+                <pre id="botLogViewer" class="log-viewer bot-console-pre">(Chọn một bot để xem log trực tiếp)</pre>
+                <form id="botChatForm" class="bot-chat-form hidden">
+                  <input id="botChatInput" type="text" class="bot-chat-input" placeholder="Nhập tên bài hát (tìm top 5), /play <tên/link/thư mục>, /playlist, /pause..." autocomplete="off" />
+                  <button id="botChatSendBtn" class="btn btn-primary btn-sm bot-chat-send" type="submit" title="Gửi lệnh">
+                    <svg class="bot-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                    <span>Gửi</span>
+                  </button>
+                </form>
+                <div id="botConsoleMeta" class="bot-console-foot">Chưa chọn bot</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel: System Governance & Local AI -->
+        <section id="panel-system" class="hub-panel native-panel">
+          <div class="panel-header">
+            <div>
+              <h1>Hệ thống &amp; AI Local</h1>
+            </div>
+            <div class="header-actions">
+              <button id="sysRefreshBtn" class="btn btn-secondary" type="button">Cập nhật</button>
+              <button id="sysReleaseRamBtn" class="btn btn-primary" type="button">Giải phóng RAM</button>
+            </div>
+          </div>
+
+          <div class="telemetry-cards" id="sysTelemetryCards"></div>
+
+          <div class="panel-grid">
+            <div class="card sys-config-card">
+              <div class="card-head">
+                <h3>Cấu hình kiểm soát tài nguyên</h3>
+                <button id="sysSaveConfigBtn" class="btn btn-primary btn-sm" type="button">Lưu cấu hình</button>
+              </div>
+              <div class="config-grid">
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgMaxDl">Số tải đồng thời</label>
+                    <span class="cfg-hint">1–4</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgMaxDl" type="number" min="1" max="4" step="1" class="num-input" />
+                    <span class="num-unit">luồng</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgMaxFf">FFmpeg đồng thời</label>
+                    <span class="cfg-hint">1–2</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgMaxFf" type="number" min="1" max="2" step="1" class="num-input" />
+                    <span class="num-unit">luồng</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgOcrTtl">Tự tắt OCR sau rảnh</label>
+                    <span class="cfg-hint">30–1800</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgOcrTtl" type="number" min="30" max="1800" step="30" class="num-input" />
+                    <span class="num-unit">giây</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgAiTtl">Tự tắt AI sau rảnh</label>
+                    <span class="cfg-hint">30–1800</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgAiTtl" type="number" min="30" max="1800" step="30" class="num-input" />
+                    <span class="num-unit">giây</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgTgIdle">Ngắt Telegram sau rảnh</label>
+                    <span class="cfg-hint">60–3600</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgTgIdle" type="number" min="60" max="3600" step="30" class="num-input" />
+                    <span class="num-unit">giây</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgCacheMb">Giới hạn cache Telegram</label>
+                    <span class="cfg-hint">20–1000</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgCacheMb" type="number" min="20" max="1000" step="20" class="num-input" />
+                    <span class="num-unit">MB</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgVramGuard">VRAM Guard GPU tối thiểu</label>
+                    <span class="cfg-hint">1000–16000</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgVramGuard" type="number" min="1000" max="16000" step="200" class="num-input" />
+                    <span class="num-unit">MB</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="field-col">
+                  <div class="cfg-head">
+                    <label class="field-label" for="cfgCpuThreads">Luồng CPU khi AI fallback</label>
+                    <span class="cfg-hint">1–16</span>
+                  </div>
+                  <div class="num-control">
+                    <input id="cfgCpuThreads" type="number" min="1" max="16" step="1" class="num-input" />
+                    <span class="num-unit">luồng</span>
+                    <div class="num-steppers">
+                      <button type="button" class="num-step" data-step-dir="-1" aria-label="Giảm">&minus;</button>
+                      <button type="button" class="num-step" data-step-dir="1" aria-label="Tăng">+</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="sys-inline-actions">
+                <button id="sysPruneCacheBtn" class="btn btn-secondary btn-sm" type="button">Dọn cache Telegram ngay</button>
+                <button id="sysUnloadOcrBtn" class="btn btn-secondary btn-sm" type="button">Tắt OCR Worker</button>
+                <button id="sysUnloadAiBtn" class="btn btn-secondary btn-sm" type="button">Tắt AI Worker</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3>AI Local Worker</h3>
+                <button id="sysDiagnoseBtn" class="btn btn-secondary btn-sm" type="button">AI Chẩn đoán log</button>
+              </div>
+              <div id="aiSetupStatus" class="kv-list"></div>
+              <div id="aiDiagnosisBox" class="diagnosis-box hidden"></div>
+            </div>
+
+            <div class="card span-2">
+              <div class="card-head">
+                <h3>Log hệ thống gần nhất</h3>
+                <button id="sysRefreshLogsBtn" class="btn btn-ghost btn-sm" type="button">Tải lại log</button>
+              </div>
+              <pre id="sysLogViewer" class="log-viewer">Đang tải log...</pre>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Compact Bottom Resource Bar -->
+      <footer class="hub-statusbar">
+        <div class="status-pills">
+          <span class="st-pill"><span class="dot dot-ok"></span> RAM <strong id="sbDaemonRam">-- MB</strong></span>
+          <span class="st-pill"><span id="sbCompDot" class="dot"></span> Ext <strong id="sbCompText">--</strong></span>
+          <span class="st-pill"><span id="sbOcrDot" class="dot"></span> OCR <strong id="sbOcrText">Ngủ</strong></span>
+          <span class="st-pill"><span id="sbAiDot" class="dot"></span> AI <strong id="sbAiText">Ngủ</strong></span>
+          <span class="st-pill"><span id="sbTgDot" class="dot"></span> TG <strong id="sbTgText">Ngắt</strong></span>
+          <span id="sbBotPill" class="st-pill clickable"><span id="sbBotDot" class="dot"></span> Bot <strong id="sbBotText">0</strong></span>
+        </div>
+        <div class="status-actions">
+          <button id="sbReleaseBtn" class="sb-btn" type="button">Giải phóng RAM</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <div id="fbLightbox" class="fb-lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="fbLbTitle">
+    <div class="fb-lightbox-shell">
+      <div class="fb-lightbox-top">
+        <div class="fb-lightbox-title-wrap">
+          <span id="fbLbCounter" class="badge">1 / 1</span>
+          <span id="fbLbKindBadge" class="badge">Ảnh</span>
+          <h3 id="fbLbTitle">Xem trước</h3>
+        </div>
+        <div class="fb-btn-group">
+          <button id="fbLbQualityBtn" class="btn btn-secondary btn-sm hidden" type="button">SD</button>
+          <select id="fbLbImgQualitySel" class="select fb-lb-qual-sel hidden" title="Đổi độ phân giải xem &amp; tải ảnh trực tiếp">
+            <option value="original">Ảnh gốc (4K / Nguyên bản)</option>
+            <option value="2160p">Tối đa 4K (3840px)</option>
+            <option value="1440p">2K QHD (2560px)</option>
+            <option value="1080p">Full HD (1920px)</option>
+            <option value="720p">HD 720p (1280px)</option>
+            <option value="upscale_2x">Tăng nét 2x (Lanczos+)</option>
+            <option value="upscale_4k">Tăng nét 4K (3840px)</option>
+          </select>
+          <div id="fbLbZoomControls" class="fb-lb-zoom-bar hidden">
+            <button id="fbLbZoomOutBtn" class="btn btn-secondary btn-xs" type="button" title="Thu nhỏ (-)">&minus;</button>
+            <button id="fbLbZoomPctBtn" class="btn btn-ghost btn-xs fb-lb-zoom-pct" type="button" title="Bấm để về vừa khung (0)">Vừa</button>
+            <button id="fbLbZoomInBtn" class="btn btn-secondary btn-xs" type="button" title="Phóng to (+)">+</button>
+            <button id="fbLbZoomOneBtn" class="btn btn-secondary btn-xs" type="button" title="Tỷ lệ 1:1 (pixel thật)">1:1</button>
+          </div>
+          <button id="fbLbCloseBtn" class="btn btn-ghost btn-sm" type="button">&times;</button>
+        </div>
+      </div>
+      <div class="fb-lightbox-stage">
+        <button id="fbLbPrevBtn" class="fb-lb-nav fb-lb-prev" type="button" aria-label="Trước">&lsaquo;</button>
+        <div id="fbLbMediaWrap" class="fb-lb-media-wrap">
+          <div id="fbLbLoader" class="fb-lb-loader hidden">Đang tải bản xem trước...</div>
+          <img id="fbLbImg" class="fb-lb-img hidden" alt="Xem trước ảnh" draggable="false" />
+          <video id="fbLbVideo" class="fb-lb-video hidden" controls playsinline preload="auto"></video>
+          <div id="fbLbError" class="fb-lb-error hidden"></div>
+        </div>
+        <button id="fbLbNextBtn" class="fb-lb-nav fb-lb-next" type="button" aria-label="Tiếp">&rsaquo;</button>
+      </div>
+      <div id="fbLbStrip" class="fb-lb-strip hidden"></div>
+      <div class="fb-lightbox-foot">
+        <div id="fbLbDesc" class="fb-lb-desc"></div>
+        <div class="fb-btn-group">
+          <button id="fbLbDownloadBtn" class="btn btn-primary btn-sm" type="button">Tải bài này</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="lnkMdModal" class="lnk-md-modal hidden" role="dialog" aria-modal="true" aria-labelledby="lnkMdTitle">
+    <div class="lnk-md-shell">
+      <div class="lnk-md-head">
+        <div>
+          <h3 id="lnkMdTitle">Xem nội dung Markdown</h3>
+          <div id="lnkMdMeta" class="fb-preview-status"></div>
+        </div>
+        <div class="fb-btn-group">
+          <button id="lnkMdCopyBtn" class="btn btn-secondary btn-sm" type="button">Sao chép</button>
+          <button id="lnkMdCloseBtn" class="btn btn-ghost btn-sm" type="button">&times;</button>
+        </div>
+      </div>
+      <div class="lnk-md-body">
+        <pre id="lnkMdContent" class="lnk-md-pre"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="lnkPickerModal" class="lnk-md-modal hidden" role="dialog" aria-modal="true" aria-labelledby="lnkPickerTitle">
+    <div class="lnk-picker-shell">
+      <div class="lnk-md-head">
+        <div>
+          <h3 id="lnkPickerTitle">Chọn vùng cần lấy trực tiếp trên ảnh thật</h3>
+          <div id="lnkPickerSub" class="fb-preview-status">Kéo khung chữ nhật hoặc bấm vào khối bắt đầu để cắt gọn nội dung.</div>
+        </div>
+        <div class="fb-btn-group">
+          <button id="lnkPickerResetSelBtn" class="btn btn-ghost btn-sm" type="button">Chọn lại</button>
+          <button id="lnkPickerCloseBtn" class="btn btn-ghost btn-sm" type="button">&times;</button>
+        </div>
+      </div>
+
+      <div class="lnk-picker-toolbar">
+        <div class="lnk-filter-bar" id="lnkPickerModeGroup">
+          <button class="lnk-filter-btn active" data-pick-mode="from-here" type="button">Từ khối này trở xuống</button>
+          <button class="lnk-filter-btn" data-pick-mode="box" type="button">Kéo khung chữ nhật</button>
+        </div>
+        <span id="lnkPickerStats" class="badge">Chưa chọn vùng</span>
+        <label class="lnk-inline-opt">
+          <input id="lnkPickerSaveDomainChk" type="checkbox" checked />
+          <span id="lnkPickerSaveDomainLbl">Nhớ vùng cho trang này</span>
+        </label>
+        <button id="lnkPickerApplyBtn" class="btn btn-primary btn-sm" type="button" disabled>Áp dụng vùng chọn</button>
+      </div>
+
+      <div id="lnkPickerStageWrap" class="lnk-picker-stage-wrap">
+        <div id="lnkPickerLoader" class="empty-msg">Đang chụp ảnh trang thật bằng Edge/Chrome...</div>
+        <div id="lnkPickerCanvas" class="lnk-picker-canvas hidden">
+          <img id="lnkPickerImg" class="lnk-picker-img" alt="Ảnh trang web thật" draggable="false" />
+          <div id="lnkPickerOverlay" class="lnk-picker-overlay"></div>
+          <div id="lnkPickerDragBox" class="lnk-pick-dragbox hidden"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="lnkSettingsModal" class="lnk-md-modal hidden" role="dialog" aria-modal="true" aria-labelledby="lnkSettingsTitle">
+    <div class="lnk-settings-shell">
+      <div class="lnk-auth-head">
+        <div class="lnk-auth-head-title">
+          <h3 id="lnkSettingsTitle">Cài đặt LnkScan</h3>
+          <div class="lnk-auth-sub">Tùy chỉnh thư mục lưu, chất lượng ảnh và xuất bài viết</div>
+        </div>
+        <div class="lnk-auth-head-actions">
+          <button id="lnkSettingsCloseBtn" class="btn btn-ghost btn-sm lnk-icon-close" type="button">&times;</button>
+        </div>
+      </div>
+
+      <div class="lnk-settings-body">
+        <div class="field-col">
+          <label class="field-label" for="lnkDirInput">Thư mục lưu tệp tải về</label>
+          <div class="input-with-btn">
+            <input id="lnkDirInput" type="text" class="input" />
+            <button id="lnkPickDirBtn" class="btn btn-ghost btn-sm hidden" type="button">Chọn...</button>
+          </div>
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="lnkCookiesInput">File cookies.txt (tùy chọn)</label>
+          <div class="input-with-btn">
+            <input id="lnkCookiesInput" type="text" class="input" />
+            <button id="lnkPickCookiesBtn" class="btn btn-ghost btn-sm hidden" type="button">Chọn...</button>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field-col">
+            <label class="field-label" for="lnkDefaultImgQuality">Mức ảnh mặc định</label>
+            <select id="lnkDefaultImgQuality" class="select">
+              <option value="original">Ảnh gốc (4K / Nguyên bản)</option>
+              <optgroup label="Giảm phân giải (nhẹ hơn)">
+                <option value="2160p">Tối đa 4K (3840px)</option>
+                <option value="1440p">2K QHD (2560px)</option>
+                <option value="1080p">Full HD (1920px)</option>
+                <option value="720p">HD 720p (1280px)</option>
+              </optgroup>
+              <optgroup label="Tăng phân giải (nét hơn)">
+                <option value="upscale_2x">Tăng nét 2x (Lanczos+)</option>
+                <option value="upscale_4k">Tăng nét lên 4K (3840px)</option>
+              </optgroup>
+            </select>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="lnkDefaultImgFormat">Định dạng ảnh</label>
+            <select id="lnkDefaultImgFormat" class="select">
+              <option value="original">Giữ nguyên định dạng gốc</option>
+              <option value="png">PNG (Không nén mất dữ liệu)</option>
+              <option value="jpg">JPG (Chất lượng cao 92%)</option>
+              <option value="webp">WebP (Nhẹ, sắc nét)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field-col">
+            <label class="field-label" for="lnkDefaultRenderMode">Chế độ chụp bài viết</label>
+            <select id="lnkDefaultRenderMode" class="select">
+              <option value="reader">Đọc sạch (Reader)</option>
+              <option value="original">Web gốc (Original)</option>
+            </select>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="lnkSliceHeightInput">Chiều cao cắt (px)</label>
+            <input id="lnkSliceHeightInput" type="number" class="input" min="900" max="3000" step="50" value="1650" />
+          </div>
+        </div>
+        <label class="lnk-check-inline">
+          <input id="lnkDefaultMdAssetsChk" type="checkbox" />
+          <span>Tải ảnh vào <code>assets/</code> khi xuất <code>.md</code></span>
+        </label>
+
+        <div class="lnk-auth-foot">
+          <button id="lnkSettingsCancelBtn" class="btn btn-ghost btn-sm" type="button">Đóng</button>
+          <button id="lnkSaveSettingsBtn" class="btn btn-primary btn-sm" type="button">Lưu cài đặt</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="lnkAuthModal" class="lnk-md-modal hidden" role="dialog" aria-modal="true" aria-labelledby="lnkAuthTitle">
+    <div class="lnk-auth-shell">
+      <div class="lnk-auth-head">
+        <div class="lnk-auth-head-title">
+          <h3 id="lnkAuthTitle">Phiên đăng nhập trình duyệt</h3>
+          <div id="lnkAuthPathHint" class="lnk-auth-sub">Lưu hồ sơ riêng · 0 MB RAM khi nghỉ</div>
+        </div>
+        <div class="lnk-auth-head-actions">
+          <span id="lnkAuthStatusBadge" class="badge">Chưa lưu</span>
+          <button id="lnkAuthCloseBtn" class="btn btn-ghost btn-sm lnk-icon-close" type="button">&times;</button>
+        </div>
+      </div>
+
+      <div class="lnk-auth-body">
+        <div class="lnk-auth-card">
+          <div class="field-label">1. Chọn trình duyệt</div>
+          <div id="lnkAuthBrowserList" class="lnk-browser-grid"></div>
+        </div>
+
+        <div class="lnk-auth-card">
+          <div class="field-label">2. Mở trang đăng nhập</div>
+          <div class="lnk-auth-sites" id="lnkAuthQuickSites">
+            <button class="btn btn-secondary btn-xs" type="button" data-auth-site="https://mypikpak.com">PikPak</button>
+            <button class="btn btn-secondary btn-xs" type="button" data-auth-site="https://www.facebook.com">Facebook</button>
+            <button class="btn btn-secondary btn-xs" type="button" data-auth-site="https://www.youtube.com">YouTube</button>
+            <button class="btn btn-secondary btn-xs" type="button" data-auth-site="https://drive.google.com">Google Drive</button>
+          </div>
+          <div class="lnk-auth-url-row">
+            <input id="lnkAuthUrlInput" type="text" class="input" value="https://mypikpak.com" placeholder="https://mypikpak.com" aria-label="Đường dẫn trang đăng nhập" />
+            <button id="lnkAuthOpenBtn" class="btn btn-primary btn-sm" type="button">Mở trình duyệt để đăng nhập</button>
+          </div>
+        </div>
+
+        <label class="lnk-check-inline">
+          <input id="lnkUseAuthProfileChk" type="checkbox" checked />
+          <span>Tự động dùng phiên này khi quét sâu &amp; lấy ảnh gốc</span>
+        </label>
+
+        <div class="lnk-auth-tip">
+          Mẹo: Đăng nhập xong hãy <strong>đóng cửa sổ trình duyệt</strong> để lưu phiên, sau đó quay lại LnkScan bấm <strong>Quét Link</strong>.
+        </div>
+
+        <div class="lnk-auth-foot">
+          <button id="lnkAuthRefreshBtn" class="btn btn-ghost btn-sm" type="button">Kiểm tra lại</button>
+          <button id="lnkAuthClearBtn" class="btn btn-danger btn-sm" type="button">Xóa hồ sơ</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="hubToast" class="hub-toast-container"></div>
+  <script type="module" src="/static/js/shell.js?v=17"></script>
+</body>
+</html>

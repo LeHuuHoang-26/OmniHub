@@ -1,0 +1,140 @@
+//! Comprehensive Rust unit tests for OmniHub-Rust core & all ported modules.
+
+#[cfg(test)]
+mod tests {
+    use crate::server::bots::parse_bot_ui_manifest;
+    use crate::server::lumiscan::models::{
+        compute_semester_time_info, compute_week1_monday, default_period_slots, normalize_to_monday,
+        pick_course_color, CourseItem, ScheduleProfile, Session,
+    };
+    use crate::server::lumiscan::schedule::{
+        detect_conflicts, format_sessions, format_weeks, parse_dut_excel_schedule,
+        parse_dut_text_schedule, parse_excel_file, parse_weeks, strip_accents,
+    };
+    use crate::server::lumiscan::storage::{export_csv, export_ics, merge_courses};
+    use crate::win_sys::{get_process_ram_mb, global_job, parse_hotkey_spec};
+
+    #[test]
+    fn test_01_win_job_ram_and_hotkeys() {
+        assert!(global_job().is_active(), "Windows Job Object should be active");
+        let ram = get_process_ram_mb(std::process::id());
+        assert!(ram > 0.5 && ram < 500.0, "Process RAM should be reasonable: {} MB", ram);
+        assert!(parse_hotkey_spec("alt+m").is_some());
+        assert!(parse_hotkey_spec("ctrl+alt+f5").is_some());
+        assert!(parse_hotkey_spec("m").is_none());
+        assert!(parse_hotkey_spec("badmod+x").is_none());
+    }
+
+    #[test]
+    fn test_02_lumiscan_schedule_weeks_and_conflicts() {
+        assert_eq!(strip_accents("Thứ 2: Lập trình ĐH Bách Khoa"), "Thu 2: Lap trinh DH Bach Khoa");
+        let w = parse_weeks("22-25;29-31");
+        assert_eq!(w, vec![22, 23, 24, 25, 29, 30, 31]);
+        assert_eq!(format_weeks(&w), "22-25;29-31");
+
+        let s_ex = parse_dut_excel_schedule("6-7,B102;;;;;;");
+        assert_eq!(s_ex.len(), 1);
+        assert_eq!(s_ex[0].day, 2);
+        assert_eq!((s_ex[0].start_period, s_ex[0].end_period), (6, 7));
+        assert_eq!(s_ex[0].room, "B102");
+
+        let s_txt = parse_dut_text_schedule("Thứ 4: 3-5, H307; Thứ 6, 1-2, E2.403");
+        assert_eq!(s_txt.len(), 2);
+        assert_eq!(s_txt[0].day, 4);
+        assert_eq!(s_txt[1].room, "E2.403");
+        assert!(format_sessions(&s_txt).contains("Thứ 4: 3-5, H307"));
+
+        let c1 = CourseItem {
+            id: "1".into(),
+            code: "102001".into(),
+            name: "Môn A".into(),
+            sessions: vec![Session { day: 3, start_period: 1, end_period: 3, room: "H201".into() }],
+            weeks: vec![22, 23],
+            ..CourseItem::default()
+        };
+        let c2 = CourseItem {
+            id: "2".into(),
+            code: "102002".into(),
+            name: "Môn B".into(),
+            sessions: vec![Session { day: 3, start_period: 2, end_period: 4, room: "H202".into() }],
+            weeks: vec![23, 24],
+            ..CourseItem::default()
+        };
+        let conflicts = detect_conflicts(&[c1.clone(), c2.clone()]);
+        assert_eq!(conflicts.len(), 1);
+
+        let merged = merge_courses(&[c1], &[c2]);
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn test_03_lumiscan_semester_dates_csv_ics_and_excel() {
+        assert_eq!(normalize_to_monday("2026-12-17"), "2026-12-14");
+        assert_eq!(compute_week1_monday("2026-12-17", 2), "2026-12-07");
+        assert_eq!(pick_course_color("1020111"), pick_course_color("1020111"));
+
+        let prof = ScheduleProfile {
+            id: "hk1".into(),
+            name: "Học kỳ 1".into(),
+            week1_monday: "2026-12-14".into(),
+            anchor_week: 1,
+            period_times: Vec::new(),
+            courses: vec![CourseItem {
+                id: "c1".into(),
+                code: "1022021".into(),
+                name: "Công nghệ phần mềm".into(),
+                credits: Some(3.0),
+                lecturer: "Võ Đức Hoàng".into(),
+                sessions: vec![Session { day: 6, start_period: 9, end_period: 10, room: "E2.403".into() }],
+                weeks: vec![1, 2, 3],
+                ..CourseItem::default()
+            }
+            .normalize()],
+        };
+
+        let info = compute_semester_time_info(&prof, &default_period_slots());
+        assert_eq!(info["configured"], true);
+        assert_eq!(info["week1_monday"], "2026-12-14");
+
+        let csv = export_csv(&prof);
+        assert!(csv.contains("Công nghệ phần mềm"));
+        let ics = export_ics(&prof, &default_period_slots());
+        assert!(ics.contains("BEGIN:VCALENDAR"));
+        assert!(ics.contains("E2.403"));
+
+        // CSV timetable parser round-trip
+        let tmp = std::env::temp_dir().join("omnihub_rust_test_sched.csv");
+        std::fs::write(
+            &tmp,
+            "Mã học phần,Tên học phần,TC,Giảng viên,Thời khóa biểu,Tuần học\n1022021,Lập trình Rust,3,GV A,\"Thứ 2: 1-3, H201\",1-15\n",
+        )
+        .unwrap();
+        let parsed = parse_excel_file(&tmp, None).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(parsed.courses.len(), 1);
+        assert_eq!(parsed.courses[0].name, "Lập trình Rust");
+        assert_eq!(parsed.courses[0].sessions.len(), 1);
+        assert_eq!(parsed.courses[0].weeks.len(), 15);
+    }
+
+    #[test]
+    fn test_04_bot_manifest_security() {
+        let valid = parse_bot_ui_manifest(
+            r#"[OMNIHUB_BOT_UI] {"name":"OmniMusic","view_url":"http://127.0.0.1:18790/view","mini_url":"http://127.0.0.1:18790/mini","chat_api":"http://127.0.0.1:18790/api/chat","supports_queue":true}"#,
+        );
+        assert!(valid.is_some());
+        let m = valid.unwrap();
+        assert_eq!(m.view_url, "http://127.0.0.1:18790/view");
+        assert!(m.supports_queue);
+
+        // Must reject non-localhost URLs (SSRF / phishing protection)
+        assert!(parse_bot_ui_manifest(
+            r#"[OMNIHUB_BOT_UI] {"view_url":"https://evil.example/view"}"#
+        )
+        .is_none());
+        assert!(parse_bot_ui_manifest(
+            r#"[OMNIHUB_BOT_UI] {"view_url":"http://127.0.0.1:18790/view","chat_api":"https://evil.example/chat"}"#
+        )
+        .is_none());
+    }
+}

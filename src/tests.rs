@@ -194,4 +194,36 @@ mod tests {
             err
         );
     }
+
+    #[test]
+    fn test_07_telegram_64bit_range_align_and_stripped_jpeg() {
+        use crate::server::telegram::stream_io::{
+            align_mtproto_range, reconstruct_stripped_jpeg, MTPROTO_CHUNK_SIZE,
+        };
+
+        // 2.7 GB video moov-at-end Range request (> i32::MAX = 2,147,483,647)
+        let start_27gb: u64 = 2_890_123_456;
+        let end_27gb: u64 = 2_899_102_923;
+        let plan = align_mtproto_range(start_27gb, end_27gb, MTPROTO_CHUNK_SIZE);
+        assert_eq!(plan.aligned_start % MTPROTO_CHUNK_SIZE, 0, "Offset MUST be multiple of 512KB");
+        assert!(plan.aligned_start <= start_27gb);
+        assert_eq!(plan.aligned_start + plan.initial_drop as u64, start_27gb);
+        assert_eq!(plan.want_len, end_27gb - start_27gb + 1);
+        assert!(plan.total_chunks >= 18);
+
+        // 4.2 GB arbitrary unbuffered seek
+        let start_42gb: u64 = 4_500_000_123;
+        let end_42gb: u64 = 4_501_048_575;
+        let plan4 = align_mtproto_range(start_42gb, end_42gb, MTPROTO_CHUNK_SIZE);
+        assert_eq!(plan4.aligned_start % MTPROTO_CHUNK_SIZE, 0);
+        assert_eq!(plan4.aligned_start + plan4.initial_drop as u64, start_42gb);
+
+        // Stripped JPEG thumbnail reconstruction
+        let jpg = reconstruct_stripped_jpeg(&[0x01, 40, 22, 0xAB, 0xCD]).expect("valid stripped jpeg");
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]); // SOI
+        assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]); // EOI
+        assert_eq!(jpg[164], 40);
+        assert_eq!(jpg[166], 22);
+        assert!(reconstruct_stripped_jpeg(&[0x00, 1, 2]).is_none());
+    }
 }

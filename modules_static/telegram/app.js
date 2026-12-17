@@ -148,10 +148,11 @@
 
       if (auth.cryptg_enabled) {
         badge.className = "badge badge-ok";
-        badge.textContent = "⚡ Tăng tốc C/AES (cryptg)";
+        badge.textContent = "⚡ Tăng tốc Rust AES-NI";
+        badge.title = "Giải mã AES-IGE native (Rust/AES-NI) + 4 luồng đọc trước song song";
       } else {
         badge.className = "badge badge-warn";
-        badge.textContent = "⚠️ Chế độ Python thuần";
+        badge.textContent = "⚠️ Chế độ tiêu chuẩn";
       }
 
       const ffBadge = $("#ffmpegBadge");

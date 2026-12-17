@@ -7,6 +7,7 @@
 //! - Concurrent background download & H.264 MP4 conversion worker with named SSE (`snapshot` / `update`)
 
 pub mod links;
+pub mod stream_io;
 
 use crate::config::atomic_write_json;
 use crate::paths::{default_downloads_subdir, find_ffmpeg, find_ffprobe, paths};
@@ -21,7 +22,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use grammers_client::grammers_tl_types as tl;
 use grammers_client::types::photo_sizes::PhotoSize;
-use grammers_client::types::{Chat, Downloadable, LoginToken, Media, Message, PasswordToken};
+use grammers_client::types::{Chat, LoginToken, Media, Message, PasswordToken};
 use grammers_client::{Client, Config as TgClientConfig, SignInError};
 use grammers_session::Session as TgSession;
 use links::{ext_for_mime, parse_range_header, parse_telegram_links, sanitize_windows_name, ChatRef};
@@ -34,6 +35,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use stream_io::{
+    fetch_mtproto_chunk, reconstruct_stripped_jpeg, spawn_parallel_range_reader, ChunkFetchError,
+    MTPROTO_CHUNK_SIZE,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
@@ -119,6 +124,8 @@ pub struct TelegramState {
     events_tx: broadcast::Sender<SseEventMsg>,
     dialog_cache: AsyncMutex<HashMap<i64, Chat>>,
     dialog_list_cache: AsyncMutex<Option<(Instant, Vec<CachedDialog>)>>,
+    msg_cache: AsyncMutex<HashMap<(i64, i32), (Instant, Message)>>,
+    dc_cache: Arc<StdMutex<HashMap<String, i32>>>,
     dl_sem: Arc<Semaphore>,
 }
 
@@ -148,6 +155,8 @@ impl TelegramState {
             events_tx: tx,
             dialog_cache: AsyncMutex::new(HashMap::new()),
             dialog_list_cache: AsyncMutex::new(None),
+            msg_cache: AsyncMutex::new(HashMap::new()),
+            dc_cache: Arc::new(StdMutex::new(HashMap::new())),
             dl_sem: Arc::new(Semaphore::new(max_conc)),
         }
     }
@@ -275,7 +284,19 @@ impl TelegramState {
             .map(|d| d.chat)
     }
 
-    async fn fetch_message(&self, client: &Client, chat_id: i64, msg_id: i32) -> Result<(Chat, Message), String> {
+    async fn cache_message(&self, chat_id: i64, msg: &Message) {
+        let mut cache = self.msg_cache.lock().await;
+        if cache.len() > 600 {
+            let now = Instant::now();
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(600));
+            if cache.len() > 500 {
+                cache.clear();
+            }
+        }
+        cache.insert((chat_id, msg.id()), (Instant::now(), msg.clone()));
+    }
+
+    async fn fetch_message_fresh(&self, client: &Client, chat_id: i64, msg_id: i32) -> Result<(Chat, Message), String> {
         let chat = self
             .resolve_chat_by_id(client, chat_id)
             .await
@@ -290,7 +311,25 @@ impl TelegramState {
             .flatten()
             .next()
             .ok_or_else(|| format!("Tin nhắn #{} không tồn tại hoặc đã bị xóa.", msg_id))?;
+        self.cache_message(chat_id, &msg).await;
         Ok((chat, msg))
+    }
+
+    async fn fetch_message(&self, client: &Client, chat_id: i64, msg_id: i32) -> Result<(Chat, Message), String> {
+        // Fast path: 0 network RPCs when Message is already in cache (TTL 15 min)
+        let cached_msg = {
+            let cache = self.msg_cache.lock().await;
+            cache
+                .get(&(chat_id, msg_id))
+                .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(900))
+                .map(|(_, m)| m.clone())
+        };
+        if let Some(msg) = cached_msg {
+            if let Some(chat) = self.resolve_chat_by_id(client, chat_id).await {
+                return Ok((chat, msg));
+            }
+        }
+        self.fetch_message_fresh(client, chat_id, msg_id).await
     }
 
     pub async fn get_auth_status(&self) -> Value {
@@ -340,6 +379,8 @@ impl TelegramState {
         *self.connected.lock().unwrap() = false;
         *self.dialog_list_cache.lock().await = None;
         self.dialog_cache.lock().await.clear();
+        self.msg_cache.lock().await.clear();
+        self.dc_cache.lock().unwrap().clear();
     }
 
     pub fn spawn_download_task(self: &Arc<Self>, item_id: String) {
@@ -822,8 +863,12 @@ async fn run_single_download(tg: &TelegramState, item: &DownloadItem) -> Result<
         d.total_bytes = meta.size;
     });
 
-    let downloadable = Downloadable::Media(media);
-    let mut iter = client.iter_download(&downloadable).chunk_size(512 * 1024);
+    let Some(mut location) = media_to_input_location(&media) else {
+        return Err("Định dạng media không hỗ trợ tải xuống.".to_string());
+    };
+    let dc_key = format!("m:{}:{}", item.chat_id, item.msg_id);
+    let end_byte = if meta.size > 0 { meta.size - 1 } else { u64::MAX / 2 };
+
     let mut file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|e| format!("Không tạo được file tạm: {}", e))?;
@@ -831,50 +876,83 @@ async fn run_single_download(tg: &TelegramState, item: &DownloadItem) -> Result<
     let mut downloaded = 0u64;
     let started = Instant::now();
     let mut last_emit = Instant::now();
+    let mut refreshed_ref = false;
 
-    loop {
-        if tg.cancelled_ids.lock().unwrap().contains(&item.id) {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
-            return Err("__CANCELLED__".to_string());
-        }
-        match iter.next().await {
-            Ok(Some(chunk)) => {
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|e| format!("Lỗi ghi đĩa: {}", e))?;
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
-                if last_emit.elapsed().as_millis() >= 250 {
-                    last_emit = Instant::now();
-                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                    let speed_bps = downloaded as f64 / elapsed;
-                    let speed_mbps = ((speed_bps / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
-                    let pct = if meta.size > 0 {
-                        ((downloaded as f64 / meta.size as f64) * 100.0).min(99.5)
-                    } else {
-                        50.0
-                    };
-                    let eta = if meta.size > downloaded && speed_bps > 100.0 {
-                        Some(((meta.size - downloaded) as f64 / speed_bps).ceil() as u64)
-                    } else {
-                        None
-                    };
-                    update_dl_item(&tg.downloads, &tg.events_tx, &item.id, |d| {
-                        d.downloaded_bytes = downloaded;
-                        d.progress = (pct * 10.0).round() / 10.0;
-                        d.speed_bps = speed_bps;
-                        d.speed_mbps = speed_mbps;
-                        d.eta_seconds = eta;
-                    });
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
+    'dl_outer: loop {
+        let mut rx = spawn_parallel_range_reader(
+            client.clone(),
+            location.clone(),
+            downloaded,
+            end_byte,
+            dc_key.clone(),
+            tg.dc_cache.clone(),
+        );
+
+        while let Some(chunk_res) = rx.recv().await {
+            if tg.cancelled_ids.lock().unwrap().contains(&item.id) {
+                drop(rx);
                 drop(file);
                 let _ = fs::remove_file(&part_path);
-                return Err(format!("Lỗi tải từ Telegram: {}", e));
+                return Err("__CANCELLED__".to_string());
+            }
+            match chunk_res {
+                Ok(chunk) => {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| format!("Lỗi ghi đĩa: {}", e))?;
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if last_emit.elapsed().as_millis() >= 250 {
+                        last_emit = Instant::now();
+                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        let speed_bps = downloaded as f64 / elapsed;
+                        let speed_mbps = ((speed_bps / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+                        let pct = if meta.size > 0 {
+                            ((downloaded as f64 / meta.size as f64) * 100.0).min(99.5)
+                        } else {
+                            50.0
+                        };
+                        let eta = if meta.size > downloaded && speed_bps > 100.0 {
+                            Some(((meta.size - downloaded) as f64 / speed_bps).ceil() as u64)
+                        } else {
+                            None
+                        };
+                        update_dl_item(&tg.downloads, &tg.events_tx, &item.id, |d| {
+                            d.downloaded_bytes = downloaded;
+                            d.progress = (pct * 10.0).round() / 10.0;
+                            d.speed_bps = speed_bps;
+                            d.speed_mbps = speed_mbps;
+                            d.eta_seconds = eta;
+                        });
+                    }
+                }
+                Err(ChunkFetchError::FileReferenceExpired) if !refreshed_ref => {
+                    refreshed_ref = true;
+                    drop(rx);
+                    if let Ok((_, fresh_msg)) = tg.fetch_message_fresh(&client, item.chat_id, item.msg_id).await {
+                        if let Some(fresh_media) = fresh_msg.media() {
+                            if let Some(fresh_loc) = media_to_input_location(&fresh_media) {
+                                location = fresh_loc;
+                                continue 'dl_outer;
+                            }
+                        }
+                    }
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err("File reference Telegram đã hết hạn, vui lòng thử lại.".to_string());
+                }
+                Err(ChunkFetchError::FileReferenceExpired) => {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err("File reference Telegram đã hết hạn, vui lòng thử lại.".to_string());
+                }
+                Err(ChunkFetchError::Fatal(e)) => {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!("Lỗi tải từ Telegram: {}", e));
+                }
             }
         }
+        break 'dl_outer;
     }
 
     let _ = file.flush().await;
@@ -1005,6 +1083,8 @@ fn def_30() -> usize {
 struct StreamQuery {
     #[serde(default)]
     compat: String,
+    #[serde(default)]
+    t: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1207,6 +1287,37 @@ async fn get_dialogs(State(st): State<AppState>, Query(q): Query<DialogsQuery>) 
     Json(json!({ "items": items })).into_response()
 }
 
+fn media_to_input_location(media: &Media) -> Option<tl::enums::InputFileLocation> {
+    match media {
+        Media::Photo(p) => p.to_raw_input_location(),
+        Media::Document(d) => d.to_raw_input_location(),
+        _ => None,
+    }
+}
+
+fn extract_inline_thumb_jpeg(media: &Media) -> Option<Vec<u8>> {
+    let thumbs = match media {
+        Media::Photo(p) => p.thumbs(),
+        Media::Document(d) => d.thumbs(),
+        _ => Vec::new(),
+    };
+    for t in &thumbs {
+        if let PhotoSize::Cached(c) = t {
+            if !c.bytes.is_empty() {
+                return Some(c.bytes.clone());
+            }
+        }
+    }
+    for t in &thumbs {
+        if let PhotoSize::Stripped(s) = t {
+            if let Some(jpg) = reconstruct_stripped_jpeg(&s.bytes) {
+                return Some(jpg);
+            }
+        }
+    }
+    None
+}
+
 fn serialize_media_msg(chat_id: i64, chat_title: &str, msg: &Message) -> Option<Value> {
     let meta = classify_media(msg)?;
     let msg_id = msg.id();
@@ -1216,6 +1327,17 @@ fn serialize_media_msg(chat_id: i64, chat_title: &str, msg: &Message) -> Option<
     } else {
         caption.chars().take(80).collect()
     };
+    let thumb_blur = msg
+        .media()
+        .as_ref()
+        .and_then(extract_inline_thumb_jpeg)
+        .map(|jpg| {
+            use base64::Engine;
+            format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(jpg)
+            )
+        });
     Some(json!({
         "chat_id": chat_id,
         "chat_title": chat_title,
@@ -1234,6 +1356,7 @@ fn serialize_media_msg(chat_id: i64, chat_title: &str, msg: &Message) -> Option<
         "height": meta.height,
         "duration": meta.duration,
         "has_thumb": meta.has_thumb,
+        "thumb_blur": thumb_blur,
         "date": msg.date().to_rfc3339(),
         "grouped_id": msg.grouped_id(),
         "thumb_url": format!("/api/chats/{}/messages/{}/thumb", chat_id, msg_id),
@@ -1292,6 +1415,7 @@ async fn get_chat_media(
                 if q.media_type != "all" && q.media_type != kind {
                     continue;
                 }
+                st.telegram.cache_message(chat_id, &msg).await;
                 items.push(ser);
                 if items.len() >= limit {
                     hit_end = false;
@@ -1332,6 +1456,7 @@ async fn get_chat_media(
                         continue;
                     }
                 }
+                st.telegram.cache_message(chat_id, &msg).await;
                 items.push(ser);
                 if items.len() >= limit {
                     hit_end = false;
@@ -1393,38 +1518,99 @@ async fn get_msg_thumb(
         _ => Vec::new(),
     };
 
-    // Prefer real medium JPEG thumbnail (`Size` / `Progressive`) over tiny `Stripped` or vector `Path`
-    let real_thumb = thumbs
+    // Prefer real medium JPEG thumbnail (`Size` / `Progressive`) over tiny `Stripped`
+    let remote_thumb_loc = thumbs
         .iter()
         .filter(|t| matches!(t, PhotoSize::Size(_) | PhotoSize::Progressive(_)) && t.size() > 0)
         .min_by_key(|t| {
-            // Aim for ~20KB–80KB sharp thumbnail
             let sz = t.size() as isize;
             (sz - 40_000).abs()
         })
-        .cloned()
-        .or_else(|| {
-            thumbs
-                .into_iter()
-                .find(|t| matches!(t, PhotoSize::Cached(_) | PhotoSize::Stripped(_)) && t.size() > 0)
-        });
+        .and_then(|t| t.to_raw_input_location());
 
-    let downloadable = if let Some(t) = real_thumb {
-        Downloadable::PhotoSize(t)
-    } else if matches!(media, Media::Photo(_)) {
-        Downloadable::Media(media)
-    } else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-
-    let mut iter = client.iter_download(&downloadable);
+    let dc_key = format!("m:{}:{}", chat_id, msg_id);
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = iter.next().await {
-        buf.extend_from_slice(&chunk);
-        if buf.len() > 2 * 1024 * 1024 {
-            break;
+
+    if let Some(loc) = remote_thumb_loc {
+        let mut offset = 0u64;
+        while offset < 2 * 1024 * 1024 {
+            match fetch_mtproto_chunk(
+                &client,
+                &loc,
+                offset,
+                MTPROTO_CHUNK_SIZE,
+                &dc_key,
+                &st.telegram.dc_cache,
+            )
+            .await
+            {
+                Ok(chunk) => {
+                    let eof = (chunk.len() as u64) < MTPROTO_CHUNK_SIZE;
+                    buf.extend_from_slice(&chunk);
+                    offset += chunk.len() as u64;
+                    if eof || chunk.is_empty() {
+                        break;
+                    }
+                }
+                Err(ChunkFetchError::FileReferenceExpired) => {
+                    // Refresh cached message once and retry thumb download
+                    if let Ok((_, fresh_msg)) = st.telegram.fetch_message_fresh(&client, chat_id, msg_id).await {
+                        if let Some(fm) = fresh_msg.media() {
+                            let ft = match &fm {
+                                Media::Photo(p) => p.thumbs(),
+                                Media::Document(d) => d.thumbs(),
+                                _ => Vec::new(),
+                            };
+                            if let Some(floc) = ft
+                                .iter()
+                                .filter(|t| matches!(t, PhotoSize::Size(_) | PhotoSize::Progressive(_)) && t.size() > 0)
+                                .min_by_key(|t| (t.size() as isize - 40_000).abs())
+                                .and_then(|t| t.to_raw_input_location())
+                            {
+                                if let Ok(chunk) = fetch_mtproto_chunk(
+                                    &client,
+                                    &floc,
+                                    0,
+                                    MTPROTO_CHUNK_SIZE,
+                                    &dc_key,
+                                    &st.telegram.dc_cache,
+                                )
+                                .await
+                                {
+                                    buf = chunk;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
         }
     }
+
+    // Fallback to inline `Cached` / `Stripped` JPEG or full photo if remote thumb unavailable
+    if buf.is_empty() {
+        if let Some(inline_jpg) = extract_inline_thumb_jpeg(&media) {
+            buf = inline_jpg;
+        } else if matches!(media, Media::Photo(_)) {
+            if let Some(loc) = media_to_input_location(&media) {
+                if let Ok(chunk) = fetch_mtproto_chunk(
+                    &client,
+                    &loc,
+                    0,
+                    MTPROTO_CHUNK_SIZE,
+                    &dc_key,
+                    &st.telegram.dc_cache,
+                )
+                .await
+                {
+                    buf = chunk;
+                }
+            }
+        }
+    }
+
     if buf.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1439,7 +1625,8 @@ async fn get_msg_thumb(
         .into_response()
 }
 
-/// Shared raw HTTP Range media streamer for `/preview` (photos/docs) and `/stream` (videos).
+/// Shared 64-bit Range-capable parallel MTProto media streamer for `/preview` and `/stream`.
+/// Fixes both >2GB `i32` overflow and `OFFSET_INVALID` on unbuffered seeks, with 4-way read-ahead.
 async fn stream_raw_media(
     st: &AppState,
     chat_id: i64,
@@ -1458,77 +1645,104 @@ async fn stream_raw_media(
     let Some(media) = msg.media() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Some(location) = media_to_input_location(&media) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
 
     let total_size = meta.size;
     let mime = meta.mime;
-    let downloadable = Downloadable::Media(media);
+    let dc_key = format!("m:{}:{}", chat_id, msg_id);
     let range_hdr = req_headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    if let (Some(rh), true) = (range_hdr, total_size > 0) {
-        if let Some((start, end)) = parse_range_header(&rh, total_size) {
-            // Telegram MTProto download offset must be aligned to 4096-byte boundary
-            let align = 4096u64;
-            let skip_chunks = (start / align) as i32;
-            let mut drop_prefix = (start % align) as usize;
-            let want_len = (end - start + 1) as usize;
-            let mut iter = client
-                .iter_download(&downloadable)
-                .chunk_size(4096)
-                .skip_chunks(skip_chunks)
-                .chunk_size(512 * 1024);
+    let (status, start, end, content_range) = if let (Some(rh), true) = (range_hdr, total_size > 0) {
+        if let Some((s, e)) = parse_range_header(&rh, total_size) {
+            (
+                StatusCode::PARTIAL_CONTENT,
+                s,
+                e,
+                Some(format!("bytes {}-{}/{}", s, e, total_size)),
+            )
+        } else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{}", total_size))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+        }
+    } else {
+        let e = if total_size > 0 {
+            total_size - 1
+        } else {
+            u64::MAX / 2
+        };
+        (StatusCode::OK, 0u64, e, None)
+    };
 
-            let stream = async_stream::stream! {
-                let mut remaining = want_len;
-                while remaining > 0 {
-                    match iter.next().await {
-                        Ok(Some(mut chunk)) => {
-                            if drop_prefix > 0 {
-                                if chunk.len() <= drop_prefix {
-                                    drop_prefix -= chunk.len();
-                                    continue;
+    let want_len = if total_size > 0 {
+        Some(end.saturating_sub(start).saturating_add(1))
+    } else {
+        None
+    };
+
+    let st_clone = st.clone();
+    let dc_cache = st.telegram.dc_cache.clone();
+
+    let stream = async_stream::stream! {
+        let mut cur_offset = start;
+        let mut cur_loc = location;
+        let mut refreshed = false;
+
+        'stream_outer: loop {
+            let mut rx = spawn_parallel_range_reader(
+                client.clone(),
+                cur_loc.clone(),
+                cur_offset,
+                end,
+                dc_key.clone(),
+                dc_cache.clone(),
+            );
+            while let Some(res) = rx.recv().await {
+                match res {
+                    Ok(chunk) => {
+                        cur_offset = cur_offset.saturating_add(chunk.len() as u64);
+                        yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(chunk));
+                    }
+                    Err(ChunkFetchError::FileReferenceExpired) if !refreshed => {
+                        refreshed = true;
+                        drop(rx);
+                        if let Ok((_, fresh_msg)) = st_clone.telegram.fetch_message_fresh(&client, chat_id, msg_id).await {
+                            if let Some(fm) = fresh_msg.media() {
+                                if let Some(floc) = media_to_input_location(&fm) {
+                                    cur_loc = floc;
+                                    continue 'stream_outer;
                                 }
-                                chunk = chunk.split_off(drop_prefix);
-                                drop_prefix = 0;
                             }
-                            if chunk.len() > remaining {
-                                chunk.truncate(remaining);
-                            }
-                            remaining -= chunk.len();
-                            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(chunk));
                         }
-                        _ => break,
+                        break 'stream_outer;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Telegram stream error chat={} msg={} offset={}: {:?}", chat_id, msg_id, cur_offset, e);
+                        break 'stream_outer;
                     }
                 }
-            };
-            return Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_LENGTH, want_len.to_string())
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {}-{}/{}", start, end, total_size),
-                )
-                .body(Body::from_stream(stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-    }
-
-    let mut iter = client.iter_download(&downloadable).chunk_size(512 * 1024);
-    let stream = async_stream::stream! {
-        while let Ok(Some(chunk)) = iter.next().await {
-            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(chunk));
+            }
+            break 'stream_outer;
         }
     };
+
     let mut builder = Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCEPT_RANGES, "bytes");
-    if total_size > 0 {
-        builder = builder.header(header::CONTENT_LENGTH, total_size.to_string());
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, max-age=3600");
+    if let Some(cl) = want_len {
+        builder = builder.header(header::CONTENT_LENGTH, cl.to_string());
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
     }
     builder
         .body(Body::from_stream(stream))
@@ -1553,7 +1767,7 @@ async fn get_msg_stream(
         return stream_raw_media(&st, chat_id, msg_id, &req_headers).await;
     }
 
-    // Live H.264 compatibility transcoding (`?compat=1`) for HEVC / MKV / MOV / bad-level MP4
+    // Live H.264 compatibility transcoding (`?compat=1[&t=<sec>]`) for 4K / HEVC / 10-bit / MKV / MOV
     let Some(ffmpeg) = find_ffmpeg() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1562,49 +1776,70 @@ async fn get_msg_stream(
             .into_response();
     };
 
-    // Let FFmpeg pull from our own local Range-capable raw stream so moov-at-end MP4 works instantly
+    // FFmpeg pulls from our local 64-bit Range-capable `/stream` so moov-at-end 2.7GB+ MP4 works instantly
     let src_url = format!(
         "{}/api/chats/{}/messages/{}/stream",
         paths().hub_url(),
         chat_id,
         msg_id
     );
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-reconnect".into(),
+        "1".into(),
+        "-reconnect_streamed".into(),
+        "1".into(),
+        "-reconnect_delay_max".into(),
+        "2".into(),
+    ];
+    if let Some(seek_sec) = q.t.filter(|v| v.is_finite() && *v > 0.5) {
+        args.push("-ss".into());
+        args.push(format!("{:.2}", seek_sec));
+    }
+    args.extend([
+        "-i".into(),
+        src_url,
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+        // Cap live preview transcode to 1080p so 4K/2.7GB HEVC videos start & play smoothly in real time
+        "-vf".into(),
+        "scale='min(1920,iw)':-2:flags=fast_bilinear".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "ultrafast".into(),
+        "-tune".into(),
+        "zerolatency".into(),
+        "-crf".into(),
+        "24".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-profile:v".into(),
+        "high".into(),
+        "-level".into(),
+        "4.1".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "128k".into(),
+        "-ac".into(),
+        "2".into(),
+        "-movflags".into(),
+        "frag_keyframe+empty_moov+default_base_moof".into(),
+        "-f".into(),
+        "mp4".into(),
+        "pipe:1".into(),
+    ]);
+
     let child = Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &src_url,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "24",
-            "-pix_fmt",
-            "yuv420p",
-            "-profile:v",
-            "high",
-            "-level",
-            "4.1",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -1616,9 +1851,23 @@ async fn get_msg_stream(
         let _ = child.kill().await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    if let Some(mut stderr) = child.stderr.take() {
+        let st_log = st.clone();
+        tokio::spawn(async move {
+            let mut err_buf = Vec::new();
+            let _ = stderr.read_to_end(&mut err_buf).await;
+            let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+            if !msg.is_empty() {
+                st_log.log_info(
+                    "omnihub.telegram.ffmpeg",
+                    &format!("compat stream msg#{}: {}", msg_id, msg.chars().take(280).collect::<String>()),
+                );
+            }
+        });
+    }
 
     let stream = async_stream::stream! {
-        let _guard = child; // kill_on_drop terminates ffmpeg when browser closes preview
+        let _guard = child; // kill_on_drop terminates ffmpeg immediately when user closes preview
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match stdout.read(&mut buf).await {
@@ -1717,6 +1966,7 @@ async fn resolve_links(
                             continue;
                         }
                         if let Some(ser) = serialize_media_msg(chat_id, &chat_title, &msg) {
+                            st.telegram.cache_message(chat_id, &msg).await;
                             match ser["media_type"].as_str().unwrap_or("") {
                                 "video" => video_count += 1,
                                 "photo" => photo_count += 1,
@@ -1741,6 +1991,7 @@ async fn resolve_links(
                             for nmsg in neighbors.into_iter().flatten() {
                                 if nmsg.grouped_id() == Some(gid) && seen_keys.insert((chat_id, nmsg.id())) {
                                     if let Some(ser) = serialize_media_msg(chat_id, &chat_title, &nmsg) {
+                                        st.telegram.cache_message(chat_id, &nmsg).await;
                                         match ser["media_type"].as_str().unwrap_or("") {
                                             "video" => video_count += 1,
                                             "photo" => photo_count += 1,

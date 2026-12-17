@@ -27,6 +27,7 @@ unicode-normalization = "0.1"
 # HTTP client & HTML scraping (pure Rust TLS — zero OpenSSL build dependency)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "cookies", "gzip", "brotli", "deflate"] }
 scraper = "0.22"
+tokio-tungstenite = "0.26"
 
 # Image processing, Excel, ZIP, ONNX Runtime (dynamic load)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

@@ -179,7 +179,8 @@ pub struct LumiSettings {
     pub active_profile_id: String,
     pub period_times: Vec<PeriodSlot>,
     pub notify_enabled: bool,
-    pub notify_minutes_before: u32,
+    #[serde(alias = "notify_minutes_before")]
+    pub notify_lead_minutes: u32,
     pub notify_sound: bool,
 }
 
@@ -190,7 +191,7 @@ impl Default for LumiSettings {
             active_profile_id: "default".to_string(),
             period_times: default_period_slots(),
             notify_enabled: true,
-            notify_minutes_before: 15,
+            notify_lead_minutes: 15,
             notify_sound: true,
         }
     }

@@ -24,17 +24,18 @@ if (-not (Test-Path $ExeSrc)) {
 $ExeMb = [math]::Round((Get-Item $ExeSrc).Length / 1MB, 2)
 Write-Host "      omnihub.exe: $ExeMb MB" -ForegroundColor Green
 
-$DistCore = Join-Path $Root "dist\OmniHub-Rust"
-if (Test-Path $DistCore) { Remove-Item -Recurse -Force $DistCore }
-New-Item -ItemType Directory -Force -Path $DistCore, "$DistCore\data", "$DistCore\bin", "$DistCore\models", "$DistCore\modules_static" | Out-Null
+$StageBase = Join-Path $Root "build\stage"
+if (Test-Path $StageBase) { Remove-Item -Recurse -Force $StageBase }
+$StageCore = Join-Path $StageBase "OmniHub-Rust"
+New-Item -ItemType Directory -Force -Path $StageCore, "$StageCore\data", "$StageCore\bin", "$StageCore\models", "$StageCore\modules_static" | Out-Null
 
 Write-Host "[2/4] Dang chuan bi goi Core sach..." -ForegroundColor Cyan
-Copy-Item -Force $ExeSrc (Join-Path $DistCore "OmniHub.exe")
-Copy-Item -Recurse -Force (Join-Path $Root "web") (Join-Path $DistCore "web")
-Copy-Item -Recurse -Force (Join-Path $Root "assets") (Join-Path $DistCore "assets")
-Copy-Item -Recurse -Force (Join-Path $Root "modules_static\*") (Join-Path $DistCore "modules_static\")
-Copy-Item -Force (Join-Path $PSScriptRoot "Uninstall_OmniHub.bat") (Join-Path $DistCore "Uninstall_OmniHub.bat")
-Copy-Item -Force (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $DistCore "uninstall.ps1")
+Copy-Item -Force $ExeSrc (Join-Path $StageCore "OmniHub.exe")
+Copy-Item -Recurse -Force (Join-Path $Root "web") (Join-Path $StageCore "web")
+Copy-Item -Recurse -Force (Join-Path $Root "assets") (Join-Path $StageCore "assets")
+Copy-Item -Recurse -Force (Join-Path $Root "modules_static\*") (Join-Path $StageCore "modules_static\")
+Copy-Item -Force (Join-Path $PSScriptRoot "Uninstall_OmniHub.bat") (Join-Path $StageCore "Uninstall_OmniHub.bat")
+Copy-Item -Force (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $StageCore "uninstall.ps1")
 
 @"
 OmniHub Desktop - Native Rust Edition (Windows Portable)
@@ -43,7 +44,15 @@ OmniHub Desktop - Native Rust Edition (Windows Portable)
 2. Chay truc tiep OmniHub.exe (khong can Python, khong can .NET, khong can quyen Admin).
 3. Che do chay ngam: OmniHub.exe --minimized | Che do server khong cua so: OmniHub.exe --no-ui
 4. De go cai dat sach: bam dup Uninstall_OmniHub.bat.
-"@ | Set-Content -Encoding UTF8 (Join-Path $DistCore "HUONG_DAN.txt")
+"@ | Set-Content -Encoding UTF8 (Join-Path $StageCore "HUONG_DAN.txt")
+
+$DistCore = Join-Path $Root "dist\OmniHub-Rust"
+try {
+    if (Test-Path $DistCore) { Remove-Item -Recurse -Force $DistCore -ErrorAction Stop }
+    Copy-Item -Recurse -Force $StageCore $DistCore
+} catch {
+    Write-Host "      [Canh bao] dist\OmniHub-Rust dang duoc mo, bo qua ghi de dist nhung van dong goi ZIP sach." -ForegroundColor Yellow
+}
 
 $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
@@ -52,7 +61,7 @@ if (-not $SkipZip) {
     Write-Host "[3/4] Dang nen release\OmniHub-Rust-Core-win64.zip..." -ForegroundColor Cyan
     $CoreZip = Join-Path $ReleaseDir "OmniHub-Rust-Core-win64.zip"
     if (Test-Path $CoreZip) { Remove-Item -Force $CoreZip }
-    Compress-Archive -Path $DistCore -DestinationPath $CoreZip -CompressionLevel Optimal
+    Compress-Archive -Path $StageCore -DestinationPath $CoreZip -CompressionLevel Optimal
     $CoreMb = [math]::Round((Get-Item $CoreZip).Length / 1MB, 1)
     Write-Host "      Core ZIP: $CoreZip ($CoreMb MB)" -ForegroundColor Green
 }
@@ -62,15 +71,21 @@ $OrtDll = "C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\dist\OmniHub\_inte
 $VietOnnx = "C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\models\viesvtr_v7.onnx"
 if ((Test-Path $OrtDll) -and (Test-Path $VietOnnx)) {
     Write-Host "[4/4] Dang tao goi Full kem OCR tieng Viet offline (ONNX + VieSVTR)..." -ForegroundColor Cyan
+    $StageFull = Join-Path $StageBase "OmniHub-Rust-Full"
+    Copy-Item -Recurse -Force $StageCore $StageFull
+    Copy-Item -Force $OrtDll (Join-Path $StageFull "bin\onnxruntime.dll")
+    Copy-Item -Force $VietOnnx (Join-Path $StageFull "models\viesvtr_v7.onnx")
     $DistFull = Join-Path $Root "dist\OmniHub-Rust-Full"
-    if (Test-Path $DistFull) { Remove-Item -Recurse -Force $DistFull }
-    Copy-Item -Recurse -Force $DistCore $DistFull
-    Copy-Item -Force $OrtDll (Join-Path $DistFull "bin\onnxruntime.dll")
-    Copy-Item -Force $VietOnnx (Join-Path $DistFull "models\viesvtr_v7.onnx")
+    try {
+        if (Test-Path $DistFull) { Remove-Item -Recurse -Force $DistFull -ErrorAction Stop }
+        Copy-Item -Recurse -Force $StageFull $DistFull
+    } catch {
+        Write-Host "      [Canh bao] dist\OmniHub-Rust-Full dang duoc mo, bo qua ghi de dist nhung van dong goi ZIP sach." -ForegroundColor Yellow
+    }
     if (-not $SkipZip) {
         $FullZip = Join-Path $ReleaseDir "OmniHub-Rust-Full-win64.zip"
         if (Test-Path $FullZip) { Remove-Item -Force $FullZip }
-        Compress-Archive -Path $DistFull -DestinationPath $FullZip -CompressionLevel Optimal
+        Compress-Archive -Path $StageFull -DestinationPath $FullZip -CompressionLevel Optimal
         $FullMb = [math]::Round((Get-Item $FullZip).Length / 1MB, 1)
         Write-Host "      Full ZIP: $FullZip ($FullMb MB)" -ForegroundColor Green
     }

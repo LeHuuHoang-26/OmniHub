@@ -2,8 +2,9 @@
 
 use crate::config::{atomic_write_json, save_hub_config};
 use crate::paths::{default_downloads_subdir, paths};
+use crate::server::bots::{build_bot_command, BotEntry};
 use crate::state::AppState;
-use crate::win_sys::open_in_explorer;
+use crate::win_sys::{create_child_job_for_pid, kill_pid, open_in_explorer, WindowsJobObject, CREATE_NO_WINDOW};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,9 +16,18 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 use tower_http::cors::{Any, CorsLayer};
+
+struct CustomProcRuntime {
+    pid: Option<u32>,
+    status: String,
+    job: Option<WindowsJobObject>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionJob {
@@ -71,6 +81,7 @@ struct CompanionInner {
     jobs: Vec<CompanionJob>,
     extensions: Vec<ExtensionEntry>,
     custom_logs: HashMap<String, VecDeque<String>>,
+    custom_procs: HashMap<String, CustomProcRuntime>,
 }
 
 pub struct CompanionManager {
@@ -112,6 +123,7 @@ impl CompanionManager {
                 jobs: Vec::new(),
                 extensions,
                 custom_logs: HashMap::new(),
+                custom_procs: HashMap::new(),
             })),
             ext_config_path,
             vault_dir,
@@ -228,6 +240,117 @@ impl CompanionManager {
         let _ = atomic_write_json(&self.ext_config_path, &json!({ "items": exts }));
     }
 
+    pub fn stop_all_custom(&self) {
+        let mut g = self.inner.lock().unwrap();
+        for rt in g.custom_procs.values_mut() {
+            if let Some(job) = rt.job.take() {
+                job.terminate_all();
+            }
+            if let Some(pid) = rt.pid.take() {
+                kill_pid(pid);
+            }
+            rt.status = "stopped".to_string();
+        }
+    }
+
+    pub fn active_custom_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .custom_procs
+            .values()
+            .filter(|r| r.status == "running" && r.pid.is_some())
+            .count()
+    }
+
+    pub fn start_custom(&self, ext_id: &str) -> Result<Value, (StatusCode, String)> {
+        let entry = self
+            .inner
+            .lock()
+            .unwrap()
+            .extensions
+            .iter()
+            .find(|e| e.id == ext_id)
+            .cloned()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "Không tìm thấy extension.".to_string()))?;
+        if entry.companion_script.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "Chưa cấu hình file script companion cho extension này.".to_string()));
+        }
+        let bot_like = BotEntry {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            path: entry.companion_script.clone(),
+            args: entry.companion_args.clone(),
+            cwd: entry.path.clone(),
+            auto_start: entry.companion_auto_start,
+        };
+        let (prog, args, cwd) = build_bot_command(&bot_like).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let mut child = Command::new(&prog)
+            .args(&args)
+            .current_dir(&cwd)
+            .env("PYTHONUTF8", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Không chạy được companion: {}", e)))?;
+        let pid = child.id().unwrap_or(0);
+        let job = create_child_job_for_pid(pid);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.custom_procs.insert(
+                ext_id.to_string(),
+                CustomProcRuntime { pid: Some(pid), status: "running".to_string(), job },
+            );
+            let logs = g.custom_logs.entry(ext_id.to_string()).or_insert_with(|| VecDeque::with_capacity(200));
+            logs.push_back(format!("--- Khởi chạy custom companion PID {} ---", pid));
+        }
+        let inner_out = self.inner.clone();
+        let id_out = ext_id.to_string();
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    let mut g = inner_out.lock().unwrap();
+                    let d = g.custom_logs.entry(id_out.clone()).or_insert_with(|| VecDeque::with_capacity(200));
+                    if d.len() >= 200 { d.pop_front(); }
+                    d.push_back(l);
+                }
+            });
+        }
+        let inner_w = self.inner.clone();
+        let id_w = ext_id.to_string();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            let mut g = inner_w.lock().unwrap();
+            if let Some(rt) = g.custom_procs.get_mut(&id_w) {
+                rt.pid = None;
+                rt.job = None;
+                rt.status = "stopped".to_string();
+            }
+        });
+        Ok(self.enrich_ext(&entry))
+    }
+
+    pub fn stop_custom(&self, ext_id: &str) -> Result<Value, (StatusCode, String)> {
+        let entry = {
+            let mut g = self.inner.lock().unwrap();
+            let e = g
+                .extensions
+                .iter()
+                .find(|x| x.id == ext_id)
+                .cloned()
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "Không tìm thấy extension.".to_string()))?;
+            if let Some(rt) = g.custom_procs.get_mut(ext_id) {
+                if let Some(job) = rt.job.take() { job.terminate_all(); }
+                if let Some(pid) = rt.pid.take() { kill_pid(pid); }
+                rt.status = "stopped".to_string();
+            }
+            e
+        };
+        Ok(self.enrich_ext(&entry))
+    }
+
     fn enrich_ext(&self, e: &ExtensionEntry) -> Value {
         let dir = PathBuf::from(&e.path);
         let valid = dir.is_dir();
@@ -239,6 +362,14 @@ impl CompanionManager {
         let version = manifest.get("version").and_then(|v| v.as_str()).unwrap_or("");
         let description = manifest.get("description").and_then(|v| v.as_str()).unwrap_or("");
         let manifest_version = manifest.get("manifest_version").and_then(|v| v.as_u64()).unwrap_or(3);
+        let (cc_run, cc_status, cc_pid) = {
+            let g = self.inner.lock().unwrap();
+            if let Some(rt) = g.custom_procs.get(&e.id) {
+                (rt.status == "running" && rt.pid.is_some(), rt.status.clone(), rt.pid)
+            } else {
+                (false, "stopped".to_string(), None)
+            }
+        };
         json!({
             "id": e.id,
             "name": e.name,
@@ -254,7 +385,7 @@ impl CompanionManager {
             "companion_script": e.companion_script,
             "companion_args": e.companion_args,
             "companion_auto_start": e.companion_auto_start,
-            "custom_companion": { "running": false, "status": "stopped", "pid": null },
+            "custom_companion": { "running": cc_run, "status": cc_status, "pid": cc_pid },
         })
     }
 
@@ -369,9 +500,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/companion/extensions/{ext_id}/open-folder", post(ext_open_folder))
         .route("/api/companion/extensions/{ext_id}/export-zip", post(ext_export_zip))
         .route("/api/companion/extensions/{ext_id}/companion", put(ext_update_comp))
-        .route("/api/companion/extensions/{ext_id}/companion/start", post(ext_comp_noop))
-        .route("/api/companion/extensions/{ext_id}/companion/stop", post(ext_comp_noop))
-        .route("/api/companion/extensions/{ext_id}/companion/restart", post(ext_comp_noop))
+        .route("/api/companion/extensions/{ext_id}/companion/start", post(ext_comp_start))
+        .route("/api/companion/extensions/{ext_id}/companion/stop", post(ext_comp_stop))
+        .route("/api/companion/extensions/{ext_id}/companion/restart", post(ext_comp_restart))
         .route("/api/companion/extensions/{ext_id}/companion/logs", get(ext_comp_logs))
         .route("/api/companion/extensions/{ext_id}/companion/logs/clear", post(ext_comp_logs_clear))
 }
@@ -498,7 +629,7 @@ async fn list_exts(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "items": st.companion.list_extensions(),
         "vault_dir": st.companion.vault_dir.to_string_lossy(),
-        "custom_running_count": 0,
+        "custom_running_count": st.companion.active_custom_count(),
     }))
 }
 
@@ -616,19 +747,25 @@ async fn ext_update_comp(
     Json(json!({ "item": st.companion.enrich_ext(&cloned) })).into_response()
 }
 
-async fn ext_comp_noop(State(st): State<AppState>, AxumPath(ext_id): AxumPath<String>) -> Response {
-    let entry = st
-        .companion
-        .inner
-        .lock()
-        .unwrap()
-        .extensions
-        .iter()
-        .find(|x| x.id == ext_id)
-        .cloned();
-    match entry {
-        Some(e) => Json(json!({ "item": st.companion.enrich_ext(&e) })).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "detail": "Không tìm thấy extension." }))).into_response(),
+async fn ext_comp_start(State(st): State<AppState>, AxumPath(ext_id): AxumPath<String>) -> Response {
+    match st.companion.start_custom(&ext_id) {
+        Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "detail": msg }))).into_response(),
+    }
+}
+
+async fn ext_comp_stop(State(st): State<AppState>, AxumPath(ext_id): AxumPath<String>) -> Response {
+    match st.companion.stop_custom(&ext_id) {
+        Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "detail": msg }))).into_response(),
+    }
+}
+
+async fn ext_comp_restart(State(st): State<AppState>, AxumPath(ext_id): AxumPath<String>) -> Response {
+    let _ = st.companion.stop_custom(&ext_id);
+    match st.companion.start_custom(&ext_id) {
+        Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "detail": msg }))).into_response(),
     }
 }
 

@@ -2,9 +2,13 @@
 //! Zero .NET CLR / zero pythonnet: embeds WebView2 natively inside the single Rust binary and
 //! injects a `window.pywebview.api` compatible JS bridge so all existing `web/js/*.js` works unchanged.
 
+use crate::config::load_bot_overlay_config;
 use crate::paths::{paths, APP_NAME, RUN_REG_PATH, RUN_VALUE_NAME};
 use crate::state::{AppState, UiCommand};
-use crate::win_sys::{is_autostart_enabled, open_in_explorer, set_autostart};
+use crate::win_sys::{
+    capture_screen_region_png, is_autostart_enabled, open_in_explorer, parse_hotkey_spec,
+    set_autostart,
+};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
 use serde_json::Value;
@@ -46,7 +50,10 @@ const PYWEBVIEW_BRIDGE_JS: &str = r#"
   window.pywebview = {
     api: {
       pick_folder: (initDir) => callNative('pick_folder', { init_dir: initDir || '' }),
-      pick_files: (kind) => callNative('pick_files', { kind: kind || 'all' }),
+      pick_files: (kind, multiple) => callNative('pick_files', { kind: kind || 'all', multiple: Boolean(multiple) }),
+      save_text_file: (content, suggested, filter) => callNative('save_text_file', { content: String(content || ''), suggested: suggested || 'export.txt', filter: filter || '' }),
+      save_binary_base64: (dataUrl, suggested, filter) => callNative('save_binary_base64', { data_url: String(dataUrl || ''), suggested: suggested || 'export.png', filter: filter || '' }),
+      capture_screen_region: () => callNative('capture_screen_region', {}),
       open_path: (p, select) => callNative('open_path', { path: p || '', select: Boolean(select) }),
       minimize_to_tray: () => callNative('minimize_to_tray', {}),
       close_chat: () => callNative('hide_chat', {}),
@@ -100,11 +107,16 @@ pub fn run_desktop_shell(
         let _ = proxy_tray.send_event(UserEvent::TrayMenu(ev.id.0));
     }));
 
-    // Global hotkey (Alt+M)
-    let _hotkey_mgr = GlobalHotKeyManager::new().ok();
-    if let Some(ref mgr) = _hotkey_mgr {
-        let hk = HotKey::new(Some(Modifiers::ALT), Code::KeyM);
-        let _ = mgr.register(hk);
+    // Global hotkey (defaults to saved bot_overlay.json hotkey, e.g. Alt+M)
+    let hotkey_mgr = GlobalHotKeyManager::new().ok();
+    let mut current_hotkey: Option<HotKey> = None;
+    if let Some(ref mgr) = hotkey_mgr {
+        let initial_spec = load_bot_overlay_config().hotkey;
+        let hk = build_hotkey_from_spec(&initial_spec)
+            .unwrap_or_else(|| HotKey::new(Some(Modifiers::ALT), Code::KeyM));
+        if mgr.register(hk).is_ok() {
+            current_hotkey = Some(hk);
+        }
         let proxy_hk = proxy.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
             if ev.state == global_hotkey::HotKeyState::Pressed {
@@ -196,13 +208,62 @@ pub fn run_desktop_shell(
                         .unwrap_or(Value::Null))
                 }
                 "pick_files" => {
-                    let picked = rfd::FileDialog::new().pick_files().unwrap_or_default();
+                    let kind = args.get("kind").and_then(|x| x.as_str()).unwrap_or("all");
+                    let multi = args.get("multiple").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let mut dlg = rfd::FileDialog::new();
+                    dlg = match kind {
+                        "images" => dlg.add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                        "excel" => dlg.add_filter("Excel / CSV", &["xlsx", "xlsm", "xls", "csv"]),
+                        "cookies" => dlg.add_filter("Cookies", &["txt"]),
+                        _ => dlg,
+                    };
+                    let picked = if multi {
+                        dlg.pick_files().unwrap_or_default()
+                    } else {
+                        dlg.pick_file().into_iter().collect()
+                    };
                     let list: Vec<Value> = picked
                         .into_iter()
                         .map(|p| Value::String(p.to_string_lossy().to_string()))
                         .collect();
                     Ok(Value::Array(list))
                 }
+                "save_text_file" => {
+                    let content = args.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                    let suggested = args.get("suggested").and_then(|x| x.as_str()).unwrap_or("export.txt");
+                    if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
+                        match std::fs::write(&path, content.as_bytes()) {
+                            Ok(()) => Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() })),
+                            Err(e) => Err(format!("Không lưu được file: {}", e)),
+                        }
+                    } else {
+                        Ok(serde_json::json!({ "ok": false, "cancelled": true }))
+                    }
+                }
+                "save_binary_base64" => {
+                    let data_url = args.get("data_url").and_then(|x| x.as_str()).unwrap_or("");
+                    let suggested = args.get("suggested").and_then(|x| x.as_str()).unwrap_or("export.png");
+                    let b64 = data_url.split_once(',').map(|(_, b)| b).unwrap_or(data_url);
+                    use base64::Engine;
+                    match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                        Ok(bytes) => {
+                            if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
+                                match std::fs::write(&path, &bytes) {
+                                    Ok(()) => Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() })),
+                                    Err(e) => Err(format!("Không lưu được file: {}", e)),
+                                }
+                            } else {
+                                Ok(serde_json::json!({ "ok": false, "cancelled": true }))
+                            }
+                        }
+                        Err(e) => Err(format!("Dữ liệu base64 không hợp lệ: {}", e)),
+                    }
+                }
+                "capture_screen_region" => match capture_screen_region_png() {
+                    Ok(Some(p)) => Ok(serde_json::json!({ "ok": true, "path": p.to_string_lossy() })),
+                    Ok(None) => Ok(serde_json::json!({ "ok": false, "cancelled": true })),
+                    Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+                },
                 "open_path" => {
                     let path = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
                     let sel = args.get("select").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -379,6 +440,16 @@ pub fn run_desktop_shell(
                         w.set_visible(false);
                     }
                 }
+                UiCommand::UpdateHotkey(spec) => {
+                    if let (Some(ref mgr), Some(new_hk)) = (&hotkey_mgr, build_hotkey_from_spec(&spec)) {
+                        if let Some(old_hk) = current_hotkey.take() {
+                            let _ = mgr.unregister(old_hk);
+                        }
+                        if mgr.register(new_hk).is_ok() {
+                            current_hotkey = Some(new_hk);
+                        }
+                    }
+                }
                 UiCommand::Quit => {
                     *control_flow = ControlFlow::Exit;
                 }
@@ -386,4 +457,37 @@ pub fn run_desktop_shell(
             _ => {}
         }
     });
+}
+
+fn build_hotkey_from_spec(spec: &str) -> Option<HotKey> {
+    let (mods_list, key) = parse_hotkey_spec(spec)?;
+    let mut mods = Modifiers::empty();
+    for m in mods_list {
+        match m.as_str() {
+            "alt" => mods |= Modifiers::ALT,
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "shift" => mods |= Modifiers::SHIFT,
+            "win" | "super" => mods |= Modifiers::SUPER,
+            _ => {}
+        }
+    }
+    let code = match key.as_str() {
+        "a" => Code::KeyA, "b" => Code::KeyB, "c" => Code::KeyC, "d" => Code::KeyD,
+        "e" => Code::KeyE, "f" => Code::KeyF, "g" => Code::KeyG, "h" => Code::KeyH,
+        "i" => Code::KeyI, "j" => Code::KeyJ, "k" => Code::KeyK, "l" => Code::KeyL,
+        "m" => Code::KeyM, "n" => Code::KeyN, "o" => Code::KeyO, "p" => Code::KeyP,
+        "q" => Code::KeyQ, "r" => Code::KeyR, "s" => Code::KeyS, "t" => Code::KeyT,
+        "u" => Code::KeyU, "v" => Code::KeyV, "w" => Code::KeyW, "x" => Code::KeyX,
+        "y" => Code::KeyY, "z" => Code::KeyZ,
+        "0" => Code::Digit0, "1" => Code::Digit1, "2" => Code::Digit2, "3" => Code::Digit3,
+        "4" => Code::Digit4, "5" => Code::Digit5, "6" => Code::Digit6, "7" => Code::Digit7,
+        "8" => Code::Digit8, "9" => Code::Digit9,
+        "f1" => Code::F1, "f2" => Code::F2, "f3" => Code::F3, "f4" => Code::F4,
+        "f5" => Code::F5, "f6" => Code::F6, "f7" => Code::F7, "f8" => Code::F8,
+        "f9" => Code::F9, "f10" => Code::F10, "f11" => Code::F11, "f12" => Code::F12,
+        "space" => Code::Space, "tab" => Code::Tab, "enter" => Code::Enter,
+        "escape" | "esc" => Code::Escape,
+        _ => return None,
+    };
+    Some(HotKey::new(if mods.is_empty() { None } else { Some(mods) }, code))
 }

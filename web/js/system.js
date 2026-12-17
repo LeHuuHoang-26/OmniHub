@@ -16,7 +16,7 @@ function renderSystemPanel(t, forceConfig = false) {
       <div class="tel-sub">PID ${t.daemon.pid}</div>
     </div>
     <div class="tel-card">
-      <div class="tel-label">UI PyWebView</div>
+      <div class="tel-label">UI WebView2</div>
       <div class="tel-val">${t.ui.ram_mb} MB</div>
       <div class="tel-sub">${t.ui.running ? `PID ${t.ui.pid}` : "Đã đóng"}</div>
     </div>

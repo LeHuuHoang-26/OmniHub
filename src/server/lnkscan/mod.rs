@@ -2,6 +2,8 @@
 //! HTML/Article/Markdown/Image/Video scanner, high-res image upgrader, live resolution/format
 //! transcoder (`image` crate), Chromium auth profile manager, and async export queue.
 
+pub mod cdp;
+
 use crate::config::{atomic_write_json, get_dir_size_bytes};
 use crate::paths::{default_downloads_subdir, find_deno, find_ytdlp, paths};
 use crate::state::AppState;
@@ -156,7 +158,13 @@ impl LnkScanState {
             .count()
     }
 
-    pub async fn scan_text(&self, text: &str, max_images: usize) -> Result<Value, String> {
+    pub async fn scan_text(
+        &self,
+        text: &str,
+        deep_scan: bool,
+        use_auth_profile: Option<bool>,
+        max_images: usize,
+    ) -> Result<Value, String> {
         let url_re = Regex::new(r"https?://[^\s<>]+").unwrap();
         let mut urls: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -173,9 +181,16 @@ impl LnkScanState {
             return Err("Không tìm thấy đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).".to_string());
         }
 
+        let cfg = self.load_config();
+        let eff_auth = use_auth_profile.unwrap_or(cfg.use_auth_profile);
+        let eff_browser = cfg.auth_browser.clone();
+
         let mut items = Vec::new();
         for url in urls {
-            match self.scan_single_url(&url, max_images).await {
+            match self
+                .scan_single_url(&url, deep_scan, eff_auth, &eff_browser, max_images)
+                .await
+            {
                 Ok(item_json) => items.push(item_json),
                 Err(err) => {
                     items.push(json!({
@@ -191,9 +206,57 @@ impl LnkScanState {
         Ok(json!({ "items": items, "count": items.len() }))
     }
 
-    async fn scan_single_url(&self, raw_url: &str, max_images: usize) -> Result<Value, String> {
+    async fn scan_single_url(
+        &self,
+        raw_url: &str,
+        deep_scan: bool,
+        use_auth_profile: bool,
+        preferred_browser: &str,
+        max_images: usize,
+    ) -> Result<Value, String> {
         let parsed = Url::parse(raw_url).map_err(|e| format!("URL không hợp lệ: {}", e))?;
         let host = parsed.host_str().unwrap_or("").to_lowercase();
+        let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+
+        if deep_scan {
+            let deep = cdp::deep_scan_url(
+                raw_url,
+                use_auth_profile,
+                Some(preferred_browser),
+                max_images,
+                false,
+            )
+            .await?;
+            let (mut entry, _) = extract_from_html(&token, &parsed, &host, &deep.html, max_images);
+            if !deep.title.trim().is_empty() {
+                entry.title = deep.title;
+            }
+            let mut seen: HashSet<String> = entry.photos.iter().map(|p| p.url.clone()).collect();
+            for u in deep.extra_image_urls {
+                if entry.photos.len() >= max_images {
+                    break;
+                }
+                if seen.insert(u.clone()) {
+                    let idx = entry.photos.len();
+                    entry.photos.push(LnkPhotoItem {
+                        index: idx,
+                        url: u,
+                        alt: String::new(),
+                        preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb", token, idx),
+                        full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx={}&size=full", token, idx),
+                    });
+                }
+            }
+            if entry.thumb_url.is_empty() {
+                if let Some(first) = entry.photos.first() {
+                    entry.thumb_url = first.url.clone();
+                }
+            }
+            let res = serialize_scanned(&entry);
+            self.tokens.lock().unwrap().insert(token, entry);
+            return Ok(res);
+        }
+
         let resp = self
             .http
             .get(raw_url)
@@ -207,8 +270,6 @@ impl LnkScanState {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_lowercase();
-
-        let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
 
         // Direct image URL
         if ctype.starts_with("image/") {
@@ -326,6 +387,7 @@ impl LnkScanState {
         formats: Vec<String>,
         image_quality: Option<String>,
         image_format: Option<String>,
+        chapter_count: usize,
         photo_indices: Option<Vec<usize>>,
     ) -> Result<Value, String> {
         let cfg = self.load_config();
@@ -383,9 +445,45 @@ impl LnkScanState {
                 "article" => {
                     let mut saved = Vec::new();
                     if let Some(art) = entry.as_ref().and_then(|e| e.article.as_ref()) {
+                        let mut full_md = art.markdown.clone();
+                        let max_ch = chapter_count.clamp(1, 30);
+                        if max_ch > 1 && !art.next_chapter_url.is_empty() {
+                            let mut next_u = art.next_chapter_url.clone();
+                            let mut visited = HashSet::new();
+                            visited.insert(eff_url.clone());
+                            for ch_i in 2..=max_ch {
+                                if next_u.is_empty() || !visited.insert(next_u.clone()) {
+                                    break;
+                                }
+                                if let Ok(r) = http.get(&next_u).send().await {
+                                    if r.status().is_success() {
+                                        let fu = r.url().clone();
+                                        let h = fu.host_str().unwrap_or("").to_lowercase();
+                                        if let Ok(ht) = r.text().await {
+                                            let (ch_entry, _) = extract_from_html("ch", &fu, &h, &ht, 100);
+                                            if let Some(ca) = ch_entry.article {
+                                                full_md.push_str("\n\n---\n\n");
+                                                full_md.push_str(&ca.markdown);
+                                                next_u = ca.next_chapter_url;
+                                                set_task_status(
+                                                    &tasks_arc,
+                                                    &tid,
+                                                    "running",
+                                                    10.0 + 80.0 * (ch_i as f64 / max_ch as f64),
+                                                    None,
+                                                    None,
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
                         if formats.is_empty() || formats.iter().any(|f| f == "md") {
                             let md_path = out_dir.join(format!("{}.md", base_name));
-                            fs::write(&md_path, &art.markdown)
+                            fs::write(&md_path, &full_md)
                                 .map_err(|e| format!("Lỗi lưu Markdown: {}", e))
                                 .map(|_| saved.push(md_path.to_string_lossy().to_string()))
                                 .map(|_| saved)
@@ -448,28 +546,36 @@ impl LnkScanState {
                     }
                 }
                 "video" => {
-                    if let Some(ytdlp) = find_ytdlp() {
-                        let mut cmd = Command::new(ytdlp);
-                        cmd.args([
-                            "--no-playlist",
-                            "-o",
-                            &out_dir.join("%(title).80s.%(ext)s").to_string_lossy(),
-                            &eff_url,
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW);
-                        if let Some(deno) = find_deno() {
-                            if let Some(d) = deno.parent() {
-                                let cp = std::env::var("PATH").unwrap_or_default();
-                                cmd.env("PATH", format!("{};{}", d.display(), cp));
+                    let ytdlp_path = match find_ytdlp() {
+                        Some(p) => Ok(p),
+                        None => {
+                            set_task_status(&tasks_arc, &tid, "running", 15.0, None, None);
+                            ensure_ytdlp_downloaded(&http).await
+                        }
+                    };
+                    match ytdlp_path {
+                        Ok(ytdlp) => {
+                            let mut cmd = Command::new(ytdlp);
+                            cmd.args([
+                                "--no-playlist",
+                                "-o",
+                                &out_dir.join("%(title).80s.%(ext)s").to_string_lossy(),
+                                &eff_url,
+                            ])
+                            .creation_flags(CREATE_NO_WINDOW);
+                            if let Some(deno) = find_deno() {
+                                if let Some(d) = deno.parent() {
+                                    let cp = std::env::var("PATH").unwrap_or_default();
+                                    cmd.env("PATH", format!("{};{}", d.display(), cp));
+                                }
+                            }
+                            match cmd.output().await {
+                                Ok(o) if o.status.success() => Ok(vec![out_dir.to_string_lossy().to_string()]),
+                                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                                Err(e) => Err(format!("Không chạy được yt-dlp: {}", e)),
                             }
                         }
-                        match cmd.output().await {
-                            Ok(o) if o.status.success() => Ok(vec![out_dir.to_string_lossy().to_string()]),
-                            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                            Err(e) => Err(format!("Không chạy được yt-dlp: {}", e)),
-                        }
-                    } else {
-                        Err("Chưa có yt-dlp.exe trong thư mục bin/ hoặc PATH để tải video.".to_string())
+                        Err(e) => Err(e),
                     }
                 }
                 _ => Err("Loại xuất không hỗ trợ.".to_string()),
@@ -814,9 +920,41 @@ pub fn router() -> Router<AppState> {
         .route("/api/lnkscan/open-folder", post(lnk_open_folder))
 }
 
+async fn ensure_ytdlp_downloaded(http: &reqwest::Client) -> Result<PathBuf, String> {
+    let bin_dir = paths().data_dir.join("bin");
+    fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("Không tạo được thư mục data/bin: {}", e))?;
+    let dest = bin_dir.join("yt-dlp.exe");
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    let resp = http
+        .get(url)
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|e| format!("Không tải được yt-dlp.exe tự động: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Tải yt-dlp.exe thất bại (HTTP {}).", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Lỗi đọc dữ liệu yt-dlp.exe: {}", e))?;
+    let tmp = dest.with_extension("exe.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("Lỗi lưu yt-dlp.exe: {}", e))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("Lỗi đổi tên yt-dlp.exe: {}", e))?;
+    Ok(dest)
+}
+
 #[derive(Deserialize)]
 struct ScanPayload {
     text: String,
+    #[serde(default)]
+    deep_scan: bool,
+    #[serde(default)]
+    use_auth_profile: Option<bool>,
     #[serde(default = "def_max_img")]
     max_images: usize,
 }
@@ -862,9 +1000,12 @@ struct ExportPayload {
     formats: Vec<String>,
     image_quality: Option<String>,
     image_format: Option<String>,
+    #[serde(default = "def_one")]
+    chapter_count: usize,
     photo_indices: Option<Vec<usize>>,
 }
 fn def_art() -> String { "article".to_string() }
+fn def_one() -> usize { 1 }
 
 #[derive(Deserialize)]
 struct OpenAuthPayload {
@@ -884,7 +1025,11 @@ struct OpenFolderPayload {
 }
 
 async fn lnk_scan(State(st): State<AppState>, Json(p): Json<ScanPayload>) -> Response {
-    match st.lnkscan.scan_text(&p.text, p.max_images.clamp(20, 1500)).await {
+    match st
+        .lnkscan
+        .scan_text(&p.text, p.deep_scan, p.use_auth_profile, p.max_images.clamp(20, 1500))
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     }
@@ -925,12 +1070,71 @@ async fn lnk_article(State(st): State<AppState>, Query(q): Query<TokenQuery>) ->
     }
 }
 
-async fn lnk_summarize() -> Response {
-    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "detail": "AI Local chưa nạp model .gguf." }))).into_response()
+async fn lnk_summarize(
+    State(st): State<AppState>,
+    Json(p): Json<TokenQuery>,
+) -> Response {
+    let entry = st.lnkscan.tokens.lock().unwrap().get(&p.token).cloned();
+    let Some(art) = entry.and_then(|e| e.article) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "detail": "Không tìm thấy bài viết để tóm tắt." }))).into_response();
+    };
+    let sample: String = art.markdown.chars().take(6000).collect();
+    let prompt = format!(
+        "Hãy tóm tắt nội dung dưới đây thành ghi chú Markdown tiếng Việt gọn, rõ ý chính (dùng tiêu đề & gạch đầu dòng):\n\n{}",
+        sample
+    );
+    let cfg_snap = st.config.lock().unwrap().clone();
+    match st
+        .ai
+        .chat_completion(
+            "Bạn là trợ lý tóm tắt bài viết và tài liệu chuyên nghiệp.",
+            &prompt,
+            900,
+            0.2,
+            &cfg_snap,
+        )
+        .await
+    {
+        Ok(summary) => Json(json!({ "ok": true, "summary": summary, "title": art.title })).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "detail": e }))).into_response(),
+    }
 }
 
-async fn lnk_visual_pick() -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Chế độ chọn vùng đang đồng bộ sang Rust CDP." }))).into_response()
+async fn lnk_visual_pick(
+    State(st): State<AppState>,
+    Json(p): Json<TokenQuery>,
+) -> Response {
+    let entry = st.lnkscan.tokens.lock().unwrap().get(&p.token).cloned();
+    let Some(e) = entry else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "detail": "Phiên quét không tồn tại." }))).into_response();
+    };
+    let cfg = st.lnkscan.load_config();
+    match cdp::deep_scan_url(&e.url, cfg.use_auth_profile, Some(&cfg.auth_browser), 50, true).await {
+        Ok(deep) => {
+            if let Some(png) = deep.screenshot_png {
+                let (w, h) = image::load_from_memory(&png)
+                    .map(|im| im.dimensions())
+                    .unwrap_or((1280, 1800));
+                use base64::Engine;
+                let data_url = format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&png)
+                );
+                Json(json!({
+                    "ok": true,
+                    "token": p.token,
+                    "url": e.url,
+                    "width": w,
+                    "height": h,
+                    "screenshot": data_url,
+                }))
+                .into_response()
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": "Không chụp được ảnh trang web." }))).into_response()
+            }
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": err }))).into_response(),
+    }
 }
 
 async fn lnk_apply_region() -> Json<Value> {
@@ -957,6 +1161,7 @@ async fn lnk_export(State(st): State<AppState>, Json(p): Json<ExportPayload>) ->
         p.formats,
         p.image_quality,
         p.image_format,
+        p.chapter_count,
         p.photo_indices,
     ) {
         Ok(v) => Json(v).into_response(),

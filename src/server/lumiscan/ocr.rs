@@ -171,10 +171,26 @@ impl NativeOcrManager {
 
         let vocab: Vec<char> = VIETOCR_VOCAB.chars().collect();
         let rgb = img.to_rgb8();
-        let (w, h) = rgb.dimensions();
+        let (orig_w, orig_h) = rgb.dimensions();
 
-        // Segment horizontal text/table rows via ink projection
-        let row_bands = segment_horizontal_bands(&rgb);
+        // Detect DUT royal-blue header bar if present and crop directly to data rows below it
+        let header_y = detect_blue_header_bottom(&rgb);
+        let work_rgb = if let Some(hy) = header_y {
+            if hy + 12 < orig_h {
+                image::imageops::crop_imm(&rgb, 0, hy, orig_w, orig_h - hy).to_image()
+            } else {
+                rgb.clone()
+            }
+        } else {
+            rgb.clone()
+        };
+        let (w, _h) = work_rgb.dimensions();
+
+        // Detect vertical table gridlines across the table body (if bordered)
+        let grid_cols = detect_vertical_grid_columns(&work_rgb);
+
+        // Segment horizontal text/table rows via ink projection (skipping solid header/border lines)
+        let row_bands = segment_horizontal_bands(&work_rgb);
         let sess = g.viet_session.as_mut().unwrap();
 
         let mut raw_lines: Vec<String> = Vec::new();
@@ -184,8 +200,12 @@ impl NativeOcrManager {
             if y1 <= y0 + 5 {
                 continue;
             }
-            let row_crop = image::imageops::crop_imm(&rgb, 0, y0, w, y1 - y0).to_image();
-            let col_bands = segment_vertical_cells(&row_crop);
+            let row_crop = image::imageops::crop_imm(&work_rgb, 0, y0, w, y1 - y0).to_image();
+            let col_bands = if grid_cols.len() >= 3 {
+                grid_cols.clone()
+            } else {
+                segment_vertical_cells(&row_crop)
+            };
             let mut row_texts: Vec<(String, f32)> = Vec::new();
             for (x0, x1) in col_bands {
                 if x1 <= x0 + 4 {
@@ -214,15 +234,96 @@ impl NativeOcrManager {
         g.busy = false;
 
         let courses = extract_courses_from_ocr_rows(&parsed_rows);
+        let format_label = if header_y.is_some() {
+            "Ảnh bảng DUT (Rust Native ONNX VieSVTR)"
+        } else {
+            "Ảnh bảng (Rust Native ONNX VieSVTR)"
+        };
         Ok(serde_json::json!({
             "format": "native_rust_ocr",
-            "format_label": "Ảnh bảng (Rust Native ONNX VieSVTR)",
-            "image_size": [w, h],
+            "format_label": format_label,
+            "image_size": [orig_w, orig_h],
+            "grid_columns": grid_cols.len(),
+            "blue_header_detected": header_y.is_some(),
             "raw_lines": raw_lines,
             "courses": courses,
             "row_count": courses.len(),
         }))
     }
+}
+
+fn detect_blue_header_bottom(rgb: &RgbImage) -> Option<u32> {
+    let (w, h) = rgb.dimensions();
+    if w < 100 || h < 60 {
+        return None;
+    }
+    let scan_limit = (h / 2).max(80).min(h);
+    let mut in_blue = false;
+    let mut start = 0u32;
+    let mut best: Option<(u32, u32)> = None;
+    for y in 0..scan_limit {
+        let mut blue_cnt = 0u32;
+        for x in 0..w {
+            let p = rgb.get_pixel(x, y);
+            let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            if b > 100 && b - r >= 28 && b - g >= 10 {
+                blue_cnt += 1;
+            }
+        }
+        if blue_cnt > w * 45 / 100 {
+            if !in_blue {
+                start = y;
+                in_blue = true;
+            }
+        } else if in_blue {
+            if y - start >= 14 {
+                best = Some((start, y + 1));
+                break;
+            }
+            in_blue = false;
+        }
+    }
+    let _ = best.map(|(s, e)| (s, e));
+    best.map(|(_, e)| e)
+}
+
+fn detect_vertical_grid_columns(rgb: &RgbImage) -> Vec<(u32, u32)> {
+    let (w, h) = rgb.dimensions();
+    if w < 120 || h < 30 {
+        return Vec::new();
+    }
+    let mut separators = Vec::new();
+    let mut in_sep = false;
+    for x in 0..w {
+        let mut border_cnt = 0u32;
+        for y in 0..h {
+            let p = rgb.get_pixel(x, y);
+            let lum = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) as u8;
+            if lum < 228 {
+                border_cnt += 1;
+            }
+        }
+        if border_cnt >= h * 72 / 100 {
+            if !in_sep {
+                separators.push(x);
+                in_sep = true;
+            }
+        } else {
+            in_sep = false;
+        }
+    }
+    if separators.len() < 4 {
+        return Vec::new();
+    }
+    let mut cols = Vec::new();
+    for pair in separators.windows(2) {
+        let x0 = pair[0] + 2;
+        let x1 = pair[1].saturating_sub(2);
+        if x1 > x0 + 8 {
+            cols.push((x0, x1));
+        }
+    }
+    cols
 }
 
 fn is_ink_pixel(p: &image::Rgb<u8>) -> bool {

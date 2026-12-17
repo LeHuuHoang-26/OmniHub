@@ -22,7 +22,7 @@ use schedule::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use storage::{export_csv, export_ics, merge_courses, LumiStorage};
@@ -33,6 +33,7 @@ pub struct LumiScanState {
     pub excel_meta: Mutex<Value>,
     pub last_excel_path: Mutex<Option<PathBuf>>,
     pub course_dict: Mutex<HashMap<String, String>>,
+    notified_keys: Mutex<(String, HashSet<String>)>,
 }
 
 impl LumiScanState {
@@ -45,7 +46,73 @@ impl LumiScanState {
             excel_meta: Mutex::new(json!({})),
             last_excel_path: Mutex::new(None),
             course_dict: Mutex::new(dict),
+            notified_keys: Mutex::new((String::new(), HashSet::new())),
         }
+    }
+
+    pub fn polish_ocr_courses(&self, val: &mut Value) {
+        let dict = self.course_dict.lock().unwrap();
+        if dict.is_empty() {
+            return;
+        }
+        if let Some(arr) = val.get_mut("courses").and_then(|v| v.as_array_mut()) {
+            for c in arr {
+                let code = c.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if code.len() >= 7 && code.chars().take(7).all(|ch| ch.is_ascii_digit()) {
+                    if let Some(official) = dict.get(&code[..7]) {
+                        if let Some(obj) = c.as_object_mut() {
+                            obj.insert("name".to_string(), json!(official));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Check if any scheduled class is starting within `notify_lead_minutes` today.
+    /// Returns list of `(title, message)` to dispatch via Windows toast (strictly empty when no class).
+    pub fn check_due_notifications(&self) -> Vec<(String, String)> {
+        let settings = self.storage.load_settings();
+        if !settings.notify_enabled {
+            return Vec::new();
+        }
+        let app = self.get_app_state();
+        let ti = &app["time_info"];
+        if !ti["can_evaluate_today"].as_bool().unwrap_or(false) {
+            return Vec::new();
+        }
+        let Some(next) = ti["next_session"].as_object() else {
+            return Vec::new();
+        };
+        let lead = settings.notify_lead_minutes.clamp(5, 60) as i64;
+        let mins = next.get("minutes_until").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if mins <= 0 || mins > lead {
+            return Vec::new();
+        }
+        let today = ti["now"]["date"].as_str().unwrap_or("").to_string();
+        let key = format!(
+            "{}:{}:{}:{}",
+            today,
+            app["active_profile"]["id"].as_str().unwrap_or(""),
+            next.get("course_id").and_then(|v| v.as_str()).unwrap_or(""),
+            next.get("start_period").and_then(|v| v.as_i64()).unwrap_or(0)
+        );
+        let mut guard = self.notified_keys.lock().unwrap();
+        if !guard.0.is_empty() && guard.0 != today {
+            guard.1.clear();
+        }
+        guard.0 = today;
+        if !guard.1.insert(key) {
+            return Vec::new();
+        }
+        let name = next.get("course_name").and_then(|v| v.as_str()).unwrap_or("Môn học");
+        let room = next.get("room").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let st_t = next.get("start_time").and_then(|v| v.as_str()).unwrap_or("");
+        let room_txt = if room.is_empty() { String::new() } else { format!(" · Phòng {}", room) };
+        vec![(
+            "LumiScan · Sắp vào học".to_string(),
+            format!("{}{} bắt đầu lúc {} (còn {} phút)", name, room_txt, st_t, mins),
+        )]
     }
 
     pub fn get_app_state(&self) -> Value {
@@ -353,6 +420,7 @@ async fn capture_upload(State(st): State<AppState>, mut multipart: Multipart) ->
             let res = tokio::task::spawn_blocking(move || ocr.scan_image_bytes(&raw_vec)).await;
             return match res {
                 Ok(Ok(mut val)) => {
+                    st.lumiscan.polish_ocr_courses(&mut val);
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("source_name".to_string(), json!(fname));
                     }
@@ -379,7 +447,10 @@ async fn capture_path(State(st): State<AppState>, Json(payload): Json<PathScanPa
     })
     .await;
     match res {
-        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Ok(mut val)) => {
+            st.lumiscan.polish_ocr_courses(&mut val);
+            Json(val).into_response()
+        }
         Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({"detail": err}))).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": err.to_string()}))).into_response(),
     }
@@ -536,8 +607,12 @@ async fn settings_update(State(st): State<AppState>, Json(patch): Json<Value>) -
     if let Some(n) = patch.get("notify_enabled").and_then(|v| v.as_bool()) {
         s.notify_enabled = n;
     }
-    if let Some(m) = patch.get("notify_minutes_before").and_then(|v| v.as_u64()) {
-        s.notify_minutes_before = (m as u32).clamp(1, 120);
+    if let Some(m) = patch
+        .get("notify_lead_minutes")
+        .or_else(|| patch.get("notify_minutes_before"))
+        .and_then(|v| v.as_u64())
+    {
+        s.notify_lead_minutes = (m as u32).clamp(5, 60);
     }
     if let Some(snd) = patch.get("notify_sound").and_then(|v| v.as_bool()) {
         s.notify_sound = snd;
@@ -564,20 +639,32 @@ async fn settings_reset_periods(State(st): State<AppState>) -> Json<Value> {
 async fn notify_test(State(st): State<AppState>) -> Json<Value> {
     let app_state = st.lumiscan.get_app_state();
     let has_next = app_state["time_info"]["next_session"].is_object();
-    let msg = if has_next {
-        format!(
-            "Sắp tới: {} - Phòng {}",
-            app_state["time_info"]["next_session"]["course_name"]
-                .as_str()
-                .unwrap_or(""),
-            app_state["time_info"]["next_session"]["room"]
-                .as_str()
-                .unwrap_or("")
-        )
+    if has_next {
+        let name = app_state["time_info"]["next_session"]["course_name"]
+            .as_str()
+            .unwrap_or("Môn học");
+        let room = app_state["time_info"]["next_session"]["room"]
+            .as_str()
+            .unwrap_or("")
+            .trim();
+        let st_t = app_state["time_info"]["next_session"]["start_time"]
+            .as_str()
+            .unwrap_or("");
+        let msg = format!(
+            "Sắp tới: {}{} lúc {}",
+            name,
+            if room.is_empty() { String::new() } else { format!(" · Phòng {}", room) },
+            st_t
+        );
+        let sent = crate::win_sys::send_windows_toast("LumiScan · Nhắc lịch học", &msg);
+        Json(json!({ "ok": true, "sent": sent, "message": msg }))
     } else {
-        "Hôm nay không có lịch học sắp tới (thông báo chỉ gửi khi có lịch).".to_string()
-    };
-    Json(json!({ "ok": true, "message": msg }))
+        Json(json!({
+            "ok": true,
+            "sent": false,
+            "message": "Hôm nay không có lịch học sắp tới (thông báo chỉ gửi khi có lịch)."
+        }))
+    }
 }
 
 async fn export_profile(

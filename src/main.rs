@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_worker;
 mod config;
 mod desktop_ui;
 mod paths;
@@ -141,15 +142,25 @@ fn main() {
             bots_bg.start_autostart_bots().await;
         });
 
-        // Background resource watchdog (auto-unload OCR after TTL)
+        // Background resource watchdog (auto-unload OCR & AI after TTL, and check due class notifications)
         let wd_state = state_srv.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
                 interval.tick().await;
-                let ttl = wd_state.config.lock().unwrap().ocr_ttl_sec;
-                if wd_state.ocr.unload_if_idle(ttl) {
+                let (ocr_ttl, ai_ttl) = {
+                    let c = wd_state.config.lock().unwrap();
+                    (c.ocr_ttl_sec, c.ai_ttl_sec)
+                };
+                if wd_state.ocr.unload_if_idle(ocr_ttl) {
                     wd_state.log_info("omnihub.watchdog", "Unloaded idle native Rust OCR session");
+                }
+                if wd_state.ai.unload_if_idle(ai_ttl) {
+                    wd_state.log_info("omnihub.watchdog", "Unloaded idle Local AI llama-server");
+                }
+                for (title, msg) in wd_state.lumiscan.check_due_notifications() {
+                    crate::win_sys::send_windows_toast(&title, &msg);
+                    wd_state.log_info("omnihub.lumiscan.notifier", &msg);
                 }
             }
         });

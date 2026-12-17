@@ -137,4 +137,31 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn test_05_telegram_links_range_and_filename_sanitizer() {
+        use crate::server::telegram::links::{
+            parse_range_header, parse_telegram_links, sanitize_windows_name, ChatRef,
+        };
+
+        let (parsed, errs) = parse_telegram_links(
+            "https://t.me/mychannel/10-12 t.me/c/1234567890/42/99?single invalid.com/1",
+            200,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(parsed[0].chat_ref, ChatRef::Public("mychannel".to_string()));
+        assert_eq!(parsed[0].message_ids, vec![10, 11, 12]);
+        assert_eq!(parsed[1].chat_ref, ChatRef::Private(1234567890));
+        assert_eq!(parsed[1].message_ids, vec![99]);
+        assert!(parsed[1].single);
+
+        assert_eq!(parse_range_header("bytes=0-499", 1000), Some((0, 499)));
+        assert_eq!(parse_range_header("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_range_header("bytes=-200", 1000), Some((800, 999)));
+        assert_eq!(parse_range_header("bytes=2000-2500", 1000), None);
+
+        assert_eq!(sanitize_windows_name("CON", "fb"), "_CON");
+        assert_eq!(sanitize_windows_name("a:b*c?d.mp4", "fb"), "a_b_c_d.mp4");
+    }
 }

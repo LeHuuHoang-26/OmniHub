@@ -1,5 +1,6 @@
 # OmniHub-Rust — Exclude builds, runtime data, models & secrets
 target/
+build/
 dist/
 release/
 data/

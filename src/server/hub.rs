@@ -4,9 +4,7 @@ use crate::config::{
     get_dir_size_bytes, load_bot_overlay_config, prune_directory_lru, save_bot_overlay_config,
     save_hub_config,
 };
-use crate::paths::{
-    find_deno, find_ffmpeg, find_llama_server, list_gguf_models, paths,
-};
+use crate::paths::{find_deno, find_ffmpeg, find_llama_server, paths};
 use crate::state::{AppState, UiCommand};
 use crate::win_sys::{get_process_ram_mb, global_job, query_gpu_vram, trim_working_set};
 use axum::extract::{Query, State};
@@ -92,16 +90,7 @@ async fn hub_status(State(st): State<AppState>, Query(q): Query<StatusQuery>) ->
             "ram_mb": 0.0,
         },
         "ocr": ocr_st,
-        "ai": {
-            "running": false,
-            "status": "stopped",
-            "pid": null,
-            "ram_mb": 0.0,
-            "llama_available": find_llama_server().is_some(),
-            "models": list_gguf_models(),
-            "expected_bin_dir": p.bin_dir.to_string_lossy(),
-            "expected_models_dir": p.models_dir.to_string_lossy(),
-        },
+        "ai": st.ai.get_status(),
         "companion": comp_st,
         "telegram": {
             "connected": tg_connected,
@@ -198,6 +187,10 @@ async fn hub_release_ram(State(st): State<AppState>) -> Json<Value> {
         st.ocr.unload();
         actions.push("ocr_unloaded");
     }
+    if st.ai.is_running() {
+        st.ai.unload();
+        actions.push("ai_unloaded");
+    }
     st.lnkscan.clear_media_cache();
     actions.push("lnkscan_cache_cleared");
     trim_working_set();
@@ -284,10 +277,14 @@ async fn hub_bot_overlay(
     State(st): State<AppState>,
     Json(p): Json<BotOverlayPayload>,
 ) -> Response {
+    let prev_hk = load_bot_overlay_config().hotkey;
     let cfg = match save_bot_overlay_config(p.bg_mode.as_deref(), p.hotkey.as_deref()) {
         Ok(c) => c,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
     };
+    if cfg.hotkey != prev_hk {
+        let _ = st.send_ui_cmd(UiCommand::UpdateHotkey(cfg.hotkey.clone()));
+    }
     let active_bot = st.bots.get_active_ui_bot(p.bot_id.as_deref());
     let ui = active_bot.as_ref().and_then(|b| b.get("ui"));
     let act = p.action.trim().to_lowercase();
@@ -359,44 +356,85 @@ async fn hub_logs(State(st): State<AppState>, Query(q): Query<LogQuery>) -> Json
     Json(json!({ "lines": [], "text": "" }))
 }
 
-async fn ai_status() -> Json<Value> {
-    let p = paths();
-    Json(json!({
-        "running": false,
-        "status": "stopped",
-        "pid": null,
-        "ram_mb": 0.0,
-        "llama_available": find_llama_server().is_some(),
-        "models": list_gguf_models(),
-        "expected_bin_dir": p.bin_dir.to_string_lossy(),
-        "expected_models_dir": p.models_dir.to_string_lossy(),
-    }))
+#[derive(Deserialize)]
+struct AiFixPayload {
+    #[serde(default)]
+    courses: Vec<Value>,
 }
 
-async fn ai_unload() -> Json<Value> {
-    Json(json!({ "ok": true, "ai": { "running": false, "status": "stopped" } }))
+#[derive(Deserialize)]
+struct AiAskPayload {
+    question: String,
 }
 
-async fn ai_lumiscan_fix() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "detail": "Chưa có llama-server.exe trong bin/ hoặc model .gguf trong models/." })),
-    )
-        .into_response()
+async fn ai_status(State(st): State<AppState>) -> Json<Value> {
+    Json(st.ai.get_status())
 }
 
-async fn ai_lumiscan_ask() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "detail": "Chưa có llama-server.exe trong bin/ hoặc model .gguf trong models/." })),
-    )
-        .into_response()
+async fn ai_unload(State(st): State<AppState>) -> Json<Value> {
+    st.ai.unload();
+    Json(json!({ "ok": true, "ai": st.ai.get_status() }))
 }
 
-async fn ai_diagnose_logs() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "detail": "Chưa có llama-server.exe trong bin/ hoặc model .gguf trong models/." })),
-    )
-        .into_response()
+async fn ai_lumiscan_fix(State(st): State<AppState>, Json(p): Json<AiFixPayload>) -> Response {
+    if p.courses.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Không có môn học nào để chuẩn hóa." }))).into_response();
+    }
+    let cfg = st.config.lock().unwrap().clone();
+    let sample = serde_json::to_string(&p.courses).unwrap_or_default();
+    let prompt = format!(
+        "Chuẩn hóa chính tả tiếng Việt cho tên môn học/giảng viên trong danh sách JSON sau. Chỉ trả về mảng JSON hợp lệ:\n{}",
+        sample
+    );
+    match st
+        .ai
+        .chat_completion("Bạn là trợ lý chuẩn hóa dữ liệu thời khóa biểu đại học.", &prompt, 1200, 0.1, &cfg)
+        .await
+    {
+        Ok(reply) => {
+            let parsed: Value = serde_json::from_str(&reply).unwrap_or_else(|_| json!(p.courses));
+            Json(json!({ "ok": true, "courses": parsed, "raw": reply })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+    }
+}
+
+async fn ai_lumiscan_ask(State(st): State<AppState>, Json(p): Json<AiAskPayload>) -> Response {
+    let q = p.question.trim();
+    if q.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Câu hỏi không được trống." }))).into_response();
+    }
+    let cfg = st.config.lock().unwrap().clone();
+    let app_state = st.lumiscan.get_app_state();
+    let prof_json = serde_json::to_string(&app_state["active_profile"]).unwrap_or_default();
+    let prompt = format!(
+        "Thời khóa biểu hiện tại (JSON):\n{}\n\nCâu hỏi của sinh viên: {}",
+        prof_json.chars().take(6000).collect::<String>(),
+        q
+    );
+    match st
+        .ai
+        .chat_completion("Bạn là trợ lý lịch học LumiScan trả lời ngắn gọn, chính xác bằng tiếng Việt.", &prompt, 600, 0.2, &cfg)
+        .await
+    {
+        Ok(answer) => Json(json!({ "ok": true, "answer": answer })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+    }
+}
+
+async fn ai_diagnose_logs(State(st): State<AppState>) -> Response {
+    let cfg = st.config.lock().unwrap().clone();
+    let logs = st.get_recent_logs(60).join("\n");
+    let prompt = format!(
+        "Hãy phân tích nhanh đoạn log hệ thống OmniHub sau và tóm tắt lỗi (nếu có) cùng cách xử lý ngắn gọn bằng tiếng Việt:\n\n{}",
+        logs
+    );
+    match st
+        .ai
+        .chat_completion("Bạn là kỹ sư hệ thống Windows/Rust chẩn đoán log.", &prompt, 600, 0.2, &cfg)
+        .await
+    {
+        Ok(diagnosis) => Json(json!({ "ok": true, "diagnosis": diagnosis })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+    }
 }

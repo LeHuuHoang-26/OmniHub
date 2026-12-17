@@ -1,5 +1,6 @@
 //! Shared Application State coordinating all Rust domain services, UI IPC channel, and log ring buffer.
 
+use crate::ai_worker::AiWorkerManager;
 use crate::config::{load_hub_config, HubConfig};
 use crate::paths::paths;
 use crate::server::bots::BotManager;
@@ -23,6 +24,7 @@ pub enum UiCommand {
     HideMini,
     ToggleChat { url: String, show_only: bool },
     HideChat,
+    UpdateHotkey(String),
     Quit,
 }
 
@@ -31,6 +33,7 @@ pub struct AppState {
     pub config: Arc<Mutex<HubConfig>>,
     pub lumiscan: Arc<LumiScanState>,
     pub ocr: Arc<NativeOcrManager>,
+    pub ai: Arc<AiWorkerManager>,
     pub bots: Arc<BotManager>,
     pub companion: Arc<CompanionManager>,
     pub lnkscan: Arc<LnkScanState>,
@@ -48,6 +51,7 @@ impl AppState {
             config: Arc::new(Mutex::new(load_hub_config())),
             lumiscan: Arc::new(LumiScanState::new()),
             ocr: Arc::new(NativeOcrManager::new()),
+            ai: Arc::new(AiWorkerManager::new()),
             bots: Arc::new(BotManager::new()),
             companion: Arc::new(CompanionManager::new()),
             lnkscan: Arc::new(LnkScanState::new()),
@@ -116,8 +120,10 @@ impl AppState {
     pub async fn shutdown_all(&self) {
         self.log_info("omnihub.core", "Shutting down OmniHub Rust services...");
         self.bots.stop_all().await;
+        self.companion.stop_all_custom();
         self.companion.stop().await;
         self.ocr.unload();
+        self.ai.unload();
         self.telegram.disconnect().await;
     }
 }

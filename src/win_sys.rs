@@ -361,3 +361,118 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(Vec<String>, String)> {
     }
     Some((mods, key))
 }
+
+/// Send a native Windows toast notification (hidden PowerShell WinRT, non-blocking).
+pub fn send_windows_toast(title: &str, message: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "''")
+    };
+    let t = esc(title);
+    let m = esc(message);
+    let ps = format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>'); \
+         $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OmniHub.Desktop.Suite').Show($toast);",
+        t, m
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+/// Launch a lightweight native Windows Forms screen-region capture overlay and return the PNG path.
+pub fn capture_screen_region_png() -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::windows::process::CommandExt;
+    let out_path = std::env::temp_dir().join(format!(
+        "omnihub_snip_{}.png",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let out_str = out_path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap($vs.Width, $vs.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($vs.Left, $vs.Top, 0, 0, $bmp.Size)
+$g.Dispose()
+
+$form = New-Object System.Windows.Forms.Form
+$form.FormBorderStyle = 'None'
+$form.StartPosition = 'Manual'
+$form.Bounds = $vs
+$form.TopMost = $true
+$form.Cursor = [System.Windows.Forms.Cursors]::Cross
+$form.DoubleBuffered = $true
+$form.BackgroundImage = $bmp
+
+$script:dragging = $false
+$script:p0 = [System.Drawing.Point]::Empty
+$script:rect = [System.Drawing.Rectangle]::Empty
+$script:saved = $false
+
+$form.Add_KeyDown({{ if ($_.KeyCode -eq 'Escape') {{ $form.Close() }} }})
+$form.Add_MouseDown({{
+    if ($_.Button -eq 'Right') {{ $form.Close(); return }}
+    $script:dragging = $true
+    $script:p0 = $_.Location
+    $script:rect = [System.Drawing.Rectangle]::Empty
+}})
+$form.Add_MouseMove({{
+    if (-not $script:dragging) {{ return }}
+    $x = [Math]::Min($script:p0.X, $_.X)
+    $y = [Math]::Min($script:p0.Y, $_.Y)
+    $w = [Math]::Abs($_.X - $script:p0.X)
+    $h = [Math]::Abs($_.Y - $script:p0.Y)
+    $script:rect = New-Object System.Drawing.Rectangle($x, $y, $w, $h)
+    $form.Invalidate()
+}})
+$form.Add_MouseUp({{
+    if (-not $script:dragging) {{ return }}
+    $script:dragging = $false
+    if ($script:rect.Width -ge 10 -and $script:rect.Height -ge 10) {{
+        $crop = $bmp.Clone($script:rect, $bmp.PixelFormat)
+        $crop.Save('{out_str}', [System.Drawing.Imaging.ImageFormat]::Png)
+        $crop.Dispose()
+        $script:saved = $true
+        $form.Close()
+    }}
+}})
+$form.Add_Paint({{
+    $shade = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(110, 15, 23, 42))
+    $_.Graphics.FillRectangle($shade, 0, 0, $form.Width, $form.Height)
+    $shade.Dispose()
+    if ($script:rect.Width -gt 2 -and $script:rect.Height -gt 2) {{
+        $_.Graphics.DrawImage($bmp, $script:rect, $script:rect, [System.Drawing.GraphicsUnit]::Pixel)
+        $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 56, 189, 248), 2)
+        $_.Graphics.DrawRectangle($pen, $script:rect)
+        $pen.Dispose()
+    }}
+}})
+[void]$form.ShowDialog()
+$bmp.Dispose()
+if ($script:saved) {{ Write-Output 'SAVED' }} else {{ Write-Output 'CANCELLED' }}
+"#
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Không mở được công cụ chụp màn hình: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.contains("SAVED") && out_path.is_file() {
+        Ok(Some(out_path))
+    } else {
+        Ok(None)
+    }
+}

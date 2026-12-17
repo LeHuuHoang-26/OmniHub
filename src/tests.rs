@@ -427,8 +427,7 @@ mod tests {
             alt: "photo_4k.png".into(),
             width: 320,
             height: 240,
-            preview_url: String::new(),
-            full_url: String::new(),
+            ..Default::default()
         }];
         assert!(compute_needs_login_hint("mypikpak.com", "https://mypikpak.com/s/S1", &low_photos, false, true));
         assert!(compute_needs_login_hint("example.org", "https://example.org/gallery", &low_photos, false, false));
@@ -440,8 +439,7 @@ mod tests {
             alt: "photo_4k.png".into(),
             width: 3840,
             height: 2160,
-            preview_url: String::new(),
-            full_url: String::new(),
+            ..Default::default()
         }];
         assert!(!compute_needs_login_hint("mypikpak.com", "https://mypikpak.com/s/S1", &hd_photos, true, false));
         assert!(!compute_needs_login_hint("example.org", "https://example.org/gallery", &hd_photos, false, false));

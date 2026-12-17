@@ -68,13 +68,16 @@ impl Default for LnkScanConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct LnkPhotoItem {
     pub index: usize,
     pub url: String,
+    #[serde(skip_serializing)]
+    pub thumb_source_url: String,
     pub alt: String,
     pub width: u32,
     pub height: u32,
+    pub size_bytes: u64,
     pub preview_url: String,
     pub full_url: String,
 }
@@ -457,8 +460,6 @@ impl LnkScanState {
                         index: 0,
                         url: thumb.clone(),
                         alt: info.title.clone(),
-                        width: 0,
-                        height: 0,
                         preview_url: format!(
                             "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
                             token
@@ -467,6 +468,7 @@ impl LnkScanState {
                             "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
                             token
                         ),
+                        ..Default::default()
                     }]
                 } else {
                     Vec::new()
@@ -532,8 +534,6 @@ impl LnkScanState {
                         index: 0,
                         url: thumb.clone(),
                         alt: title.clone(),
-                        width: 0,
-                        height: 0,
                         preview_url: format!(
                             "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
                             token
@@ -542,6 +542,7 @@ impl LnkScanState {
                             "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
                             token
                         ),
+                        ..Default::default()
                     }]
                 } else {
                     Vec::new()
@@ -644,8 +645,6 @@ impl LnkScanState {
                 index: 0,
                 url: final_url.to_string(),
                 alt: fname.clone(),
-                width: 0,
-                height: 0,
                 preview_url: format!(
                     "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
                     token
@@ -654,6 +653,7 @@ impl LnkScanState {
                     "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
                     token
                 ),
+                ..Default::default()
             };
             let entry = ScannedEntry {
                 token: token.clone(),
@@ -824,15 +824,22 @@ impl LnkScanState {
                 if is_junk_image_url(&ci.url) {
                     continue;
                 }
-                let key = canonical_image_key(&ci.url);
+                // Dedup by file_id first (critical for PikPak where all download URLs share `/download/?fid=...`!)
+                let key = if !ci.file_id.is_empty() {
+                    format!("fid:{}", ci.file_id)
+                } else {
+                    canonical_image_key(&ci.url)
+                };
                 if seen_api_keys.insert(key) {
                     let idx = clean_photos.len();
                     clean_photos.push(LnkPhotoItem {
                         index: idx,
                         url: ci.url,
+                        thumb_source_url: ci.thumb_url,
                         alt: ci.alt,
                         width: ci.width,
                         height: ci.height,
+                        size_bytes: ci.size_bytes,
                         preview_url: format!(
                             "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
                             token, idx
@@ -846,7 +853,11 @@ impl LnkScanState {
             }
             if !clean_photos.is_empty() {
                 entry.photos = clean_photos;
-                entry.thumb_url = entry.photos[0].url.clone();
+                entry.thumb_url = if !entry.photos[0].thumb_source_url.is_empty() {
+                    entry.photos[0].thumb_source_url.clone()
+                } else {
+                    entry.photos[0].url.clone()
+                };
             }
         } else {
             // Merge CDP-verified clean DOM images (with true naturalWidth/naturalHeight & deduplication)
@@ -880,9 +891,11 @@ impl LnkScanState {
                     entry.photos.push(LnkPhotoItem {
                         index: idx,
                         url: ci.url,
+                        thumb_source_url: ci.thumb_url,
                         alt: ci.alt,
                         width: ci.width,
                         height: ci.height,
+                        size_bytes: ci.size_bytes,
                         preview_url: format!(
                             "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
                             token, idx
@@ -978,12 +991,12 @@ impl LnkScanState {
         entry.has_fullres_resolver = fullres_resolved_count > 0
             || (!has_thumb_only
                 && !entry.photos.is_empty()
-                && entry.photos.iter().any(|p| p.width >= 1000 || p.height >= 1000));
+                && entry.photos.iter().any(|p| p.width >= 1000 || p.height >= 1000 || p.size_bytes >= 1_000_000));
         entry.needs_login_hint = compute_needs_login_hint(
             host,
             raw_url,
             &entry.photos,
-            auth_detected,
+            auth_detected || fullres_resolved_count > 0,
             has_thumb_only,
         );
         Ok(entry)
@@ -1039,7 +1052,12 @@ impl LnkScanState {
                         return None;
                     }
                 } else {
-                    entry.photos.get(idx)?.url.clone()
+                    let photo = entry.photos.get(idx)?;
+                    if size == "thumb" && !photo.thumb_source_url.is_empty() {
+                        photo.thumb_source_url.clone()
+                    } else {
+                        photo.url.clone()
+                    }
                 };
                 Some((url, entry.url.clone(), entry.cookies.clone()))
             })
@@ -1851,6 +1869,9 @@ pub fn is_junk_image_url(url: &str) -> bool {
         "pixel.gif",
         "1x1.",
         "/icons/",
+        "/avatar/",
+        "lh3.googleusercontent.com/a/",
+        "static.mypikpak.com/avatar",
         "gravatar.com/avatar",
     ]
     .iter()
@@ -2316,6 +2337,7 @@ pub(crate) fn extract_from_html(
                             "/api/lnkscan/media?token={}&kind=photo&idx={}&size=full",
                             token, idx
                         ),
+                        ..Default::default()
                     });
                     if photos.len() >= max_images {
                         break;
@@ -2329,8 +2351,6 @@ pub(crate) fn extract_from_html(
             index: 0,
             url: og_image.clone(),
             alt: title.clone(),
-            width: 0,
-            height: 0,
             preview_url: format!(
                 "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
                 token
@@ -2339,6 +2359,7 @@ pub(crate) fn extract_from_html(
                 "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
                 token
             ),
+            ..Default::default()
         });
     }
 
@@ -2524,6 +2545,10 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
         .map(|(i, p)| {
             let dim_suffix = if p.width > 0 && p.height > 0 {
                 format!(" ({}×{})", p.width, p.height)
+            } else if p.size_bytes >= 1_048_576 {
+                format!(" ({:.1} MB · Gốc)", p.size_bytes as f64 / 1_048_576.0)
+            } else if p.size_bytes >= 1024 {
+                format!(" ({} KB)", p.size_bytes / 1024)
             } else {
                 String::new()
             };

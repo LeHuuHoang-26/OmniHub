@@ -42,9 +42,13 @@ pub struct VisualBlock {
 pub struct CdpImageItem {
     pub url: String,
     #[serde(default)]
+    pub thumb_url: String,
+    #[serde(default)]
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+    #[serde(default)]
+    pub size_bytes: u64,
     #[serde(default)]
     pub alt: String,
     #[serde(default)]
@@ -473,6 +477,10 @@ pub(crate) fn parse_media_api_json(
             let imeta = &f["image_media_metadata"];
             let iw = imeta["width"].as_u64().unwrap_or(media_w as u64) as u32;
             let ih = imeta["height"].as_u64().unwrap_or(media_h as u64) as u32;
+            let size_bytes = f["size"]
+                .as_u64()
+                .or_else(|| f["size"].as_str().and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(0);
             let file_id = f["id"].as_str().unwrap_or("").trim().to_string();
             let has_real_fullres = web_link.starts_with("http") || !best_hd.is_empty();
             let best_img = if web_link.starts_with("http") {
@@ -487,8 +495,10 @@ pub(crate) fn parse_media_api_json(
             if !best_img.is_empty() {
                 images.push(CdpImageItem {
                     url: best_img,
+                    thumb_url: thumb_link,
                     width: iw,
                     height: ih,
+                    size_bytes,
                     alt: name,
                     file_id,
                     is_thumbnail_only: !has_real_fullres,
@@ -624,6 +634,8 @@ struct CdpNetTracker {
     seen_req_ids: HashSet<String>,
     video_urls: Vec<String>,
     auth_headers: HashMap<String, String>,
+    file_info_url: String,
+    file_info_headers: HashMap<String, String>,
     api_origin: String,
     share_id: String,
     pass_code_token: String,
@@ -636,6 +648,8 @@ impl CdpNetTracker {
             seen_req_ids: HashSet::new(),
             video_urls: Vec::new(),
             auth_headers: HashMap::new(),
+            file_info_url: String::new(),
+            file_info_headers: HashMap::new(),
             api_origin: String::new(),
             share_id: String::new(),
             pass_code_token: String::new(),
@@ -660,6 +674,14 @@ impl CdpNetTracker {
         }
     }
 
+    fn has_file_info_template(&self) -> bool {
+        !self.file_info_url.is_empty()
+            && self
+                .file_info_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("x-captcha-token"))
+    }
+
     fn on_event(&mut self, v: &Value) {
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
         if method == "Network.requestWillBeSent" {
@@ -667,18 +689,24 @@ impl CdpNetTracker {
             let url = req["url"].as_str().unwrap_or("");
             if url.contains("/drive/v1/") || url.contains("mypikpak") || url.contains("pikpak") {
                 self.capture_share_params(url);
+                let http_method = req["method"].as_str().unwrap_or("GET");
+                let is_fi = url.contains("/share/file_info") && http_method.eq_ignore_ascii_case("GET");
+                if is_fi {
+                    self.file_info_url = url.to_string();
+                    self.file_info_headers.clear();
+                }
                 if let Some(hdrs) = req["headers"].as_object() {
                     for (k, val) in hdrs {
                         let kl = k.to_lowercase();
-                        if matches!(
-                            kl.as_str(),
-                            "authorization"
-                                | "x-captcha-token"
-                                | "x-device-id"
-                                | "x-client-version"
-                        ) {
-                            if let Some(s) = val.as_str() {
-                                if !s.trim().is_empty() {
+                        if let Some(s) = val.as_str() {
+                            if s.trim().is_empty() {
+                                continue;
+                            }
+                            if kl.starts_with("x-") || kl == "authorization" || kl == "accept" {
+                                if is_fi {
+                                    self.file_info_headers.insert(k.clone(), s.to_string());
+                                }
+                                if (kl.starts_with("x-") || kl == "authorization") && !is_fi {
                                     self.auth_headers.insert(k.clone(), s.to_string());
                                 }
                             }
@@ -925,6 +953,100 @@ async fn run_cdp_session(
         }
     }
 
+    // Also extract PikPak SSR Nuxt payload (`window.useNuxtApp().payload`) when share list is hydrated in HTML
+    let is_pikpak_target = target_url.to_lowercase().contains("pikpak");
+    if is_pikpak_target {
+        let nuxt_js = r#"(() => {
+            const app = typeof window.useNuxtApp === 'function' ? window.useNuxtApp() : null;
+            const payload = app && app.payload ? app.payload : null;
+            const files = [];
+            const seenIds = new Set();
+            let shareId = '', passToken = '';
+            const seenObj = new Set();
+            const walk = (obj, depth) => {
+                if (!obj || typeof obj !== 'object' || depth > 8 || seenObj.has(obj)) return;
+                seenObj.add(obj);
+                if (typeof obj.pass_code_token === 'string' && obj.pass_code_token) passToken = obj.pass_code_token;
+                if (typeof obj.share_id === 'string' && obj.share_id) shareId = obj.share_id;
+                if (Array.isArray(obj)) {
+                    for (const it of obj) {
+                        if (it && typeof it === 'object' && it.kind === 'drive#file' && it.id) {
+                            if (!seenIds.has(it.id)) {
+                                seenIds.add(it.id);
+                                files.push({
+                                    id: it.id,
+                                    kind: it.kind,
+                                    name: it.name || '',
+                                    mime_type: it.mime_type || '',
+                                    size: it.size || '',
+                                    thumbnail_link: it.thumbnail_link || '',
+                                    web_content_link: it.web_content_link || '',
+                                    medias: Array.isArray(it.medias) ? it.medias : [],
+                                    image_media_metadata: it.image_media_metadata || {},
+                                    video_media_metadata: it.video_media_metadata || {}
+                                });
+                            }
+                        } else {
+                            walk(it, depth + 1);
+                        }
+                    }
+                    return;
+                }
+                for (const k of Object.keys(obj)) walk(obj[k], depth + 1);
+            };
+            walk(payload, 0);
+            if (!shareId) {
+                const parts = location.pathname.split('/').filter(Boolean);
+                if (parts[0] === 's' && parts[1]) shareId = parts[1];
+            }
+            return { shareId, passToken, files };
+        })()"#;
+        if let Ok(nr) = cdp_call!(
+            "Runtime.evaluate",
+            json!({ "expression": nuxt_js, "returnByValue": true }),
+            8
+        ) {
+            let nv = &nr["result"]["result"]["value"];
+            if tracker.share_id.is_empty() {
+                if let Some(sid) = nv["shareId"].as_str() {
+                    if !sid.is_empty() {
+                        tracker.share_id = sid.to_string();
+                    }
+                }
+            }
+            if tracker.pass_code_token.is_empty() {
+                if let Some(pt) = nv["passToken"].as_str() {
+                    if !pt.is_empty() {
+                        tracker.pass_code_token = pt.to_string();
+                    }
+                }
+            }
+            if tracker.api_origin.is_empty() {
+                tracker.api_origin = "https://api-drive.mypikpak.com".to_string();
+            }
+            if nv["files"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                if let Ok(raw_json) = serde_json::to_string(nv) {
+                    let (n_imgs, n_vids) = parse_media_api_json(target_url, &raw_json);
+                    let mut existing_ids: HashSet<String> = api_images
+                        .iter()
+                        .filter(|x| !x.file_id.is_empty())
+                        .map(|x| x.file_id.clone())
+                        .collect();
+                    for im in n_imgs {
+                        if im.file_id.is_empty() || existing_ids.insert(im.file_id.clone()) {
+                            api_images.push(im);
+                        }
+                    }
+                    for v in n_vids {
+                        if !api_videos.iter().any(|x| x.url == v.url) {
+                            api_videos.push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Resolve TRUE 4K `web_content_link` for PikPak/drive items that only returned thumbnails in list API!
     let mut fullres_resolved_count = api_images.iter().filter(|i| !i.is_thumbnail_only).count();
     let mut auth_detected = tracker
@@ -936,27 +1058,82 @@ async fn run_cdp_session(
         .iter()
         .filter(|i| i.is_thumbnail_only && !i.file_id.is_empty())
         .map(|i| i.file_id.clone())
-        .take(60)
+        .take(max_images.min(300))
         .collect();
 
-    if !pending_ids.is_empty() && !tracker.api_origin.is_empty() {
+    // On real PikPak shares, scroll top & double-click the 1st item so PikPak's own JS mints a valid `x-captcha-token`
+    // and fires GET `/drive/v1/share/file_info` with all required `x-*` headers!
+    if is_pikpak_target && !pending_ids.is_empty() && !tracker.has_file_info_template() {
+        let _ = cdp_call!(
+            "Runtime.evaluate",
+            json!({
+                "expression": r#"(() => {
+                    window.scrollTo(0, 0);
+                    for (const el of document.querySelectorAll('div, main, section')) {
+                        if (el.scrollTop > 0) el.scrollTop = 0;
+                    }
+                })()"#,
+                "returnByValue": true
+            }),
+            5
+        );
+        pump_events!(400);
+        let _ = cdp_call!(
+            "Runtime.evaluate",
+            json!({
+                "expression": r#"(() => {
+                    const imgs = Array.from(document.querySelectorAll('img')).filter(i => {
+                        const a = (i.alt || '').toLowerCase();
+                        return a.endsWith('.png') || a.endsWith('.jpg') || a.endsWith('.jpeg') || a.endsWith('.webp');
+                    });
+                    if (imgs[0]) {
+                        imgs[0].scrollIntoView();
+                        imgs[0].click();
+                        const c = imgs[0].closest('[class*="item"],[class*="file"],[class*="row"],li,tr');
+                        if (c) { c.click(); c.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); }
+                    }
+                })()"#,
+                "returnByValue": true
+            }),
+            5
+        );
+        let wait_end = Instant::now() + Duration::from_millis(6500);
+        while Instant::now() < wait_end && !tracker.has_file_info_template() {
+            pump_events!(350);
+        }
+    }
+
+    if !pending_ids.is_empty() && (!tracker.api_origin.is_empty() || !tracker.file_info_url.is_empty()) {
         let ids_json = serde_json::to_string(&pending_ids).unwrap_or_else(|_| "[]".to_string());
-        let hdrs_json =
-            serde_json::to_string(&tracker.auth_headers).unwrap_or_else(|_| "{}".to_string());
-        let origin_json = serde_json::to_string(&tracker.api_origin).unwrap_or_else(|_| "\"\"".to_string());
-        let share_json = serde_json::to_string(&tracker.share_id).unwrap_or_else(|_| "\"\"".to_string());
-        let pct_json = serde_json::to_string(&tracker.pass_code_token).unwrap_or_else(|_| "\"\"".to_string());
+        // When we captured exact GET `share/file_info` headers, use ONLY those exact headers (do NOT pollute with stale /about headers!)
+        let use_exact_fi = tracker.has_file_info_template();
+        let req_hdrs = if use_exact_fi {
+            tracker.file_info_headers.clone()
+        } else {
+            tracker.auth_headers.clone()
+        };
+        let hdrs_json = serde_json::to_string(&req_hdrs).unwrap_or_else(|_| "{}".to_string());
+        let exact_fi_flag = if use_exact_fi { "true" } else { "false" };
+        let tpl_url_json =
+            serde_json::to_string(&tracker.file_info_url).unwrap_or_else(|_| "\"\"".to_string());
+        let origin_json =
+            serde_json::to_string(&tracker.api_origin).unwrap_or_else(|_| "\"\"".to_string());
+        let share_json =
+            serde_json::to_string(&tracker.share_id).unwrap_or_else(|_| "\"\"".to_string());
+        let pct_json =
+            serde_json::to_string(&tracker.pass_code_token).unwrap_or_else(|_| "\"\"".to_string());
 
         let resolve_js = format!(
             r#"(async () => {{
                 const ids = {ids_json};
                 const baseHdrs = {hdrs_json};
+                const exactFi = {exact_fi_flag};
+                const tplUrl = {tpl_url_json};
                 const apiOrigin = {origin_json};
                 const shareId = {share_json};
                 const passToken = {pct_json};
-                let hasAuth = Object.keys(baseHdrs).some(k => k.toLowerCase() === 'authorization');
-                // Also inspect localStorage for PikPak OAuth credentials_* access_token
-                if (!hasAuth) {{
+                let hasAuth = exactFi || Object.keys(baseHdrs).some(k => k.toLowerCase() === 'authorization');
+                if (!exactFi && !hasAuth) {{
                     try {{
                         for (let i = 0; i < localStorage.length; i++) {{
                             const k = localStorage.key(i) || '';
@@ -975,26 +1152,31 @@ async fn run_cdp_session(
                     }} catch {{}}
                 }}
                 const out = {{}};
-                const batchSize = 6;
+                const batchSize = 8;
                 for (let i = 0; i < ids.length; i += batchSize) {{
                     const chunk = ids.slice(i, i + batchSize);
                     await Promise.all(chunk.map(async (fid) => {{
                         try {{
                             let u = '';
-                            if (shareId) {{
+                            if (tplUrl && tplUrl.startsWith('http')) {{
+                                const parsed = new URL(tplUrl);
+                                parsed.searchParams.set('file_id', fid);
+                                u = parsed.toString();
+                            }} else if (shareId) {{
                                 u = apiOrigin + '/drive/v1/share/file_info?share_id=' + encodeURIComponent(shareId)
                                     + '&file_id=' + encodeURIComponent(fid)
                                     + (passToken ? '&pass_code_token=' + encodeURIComponent(passToken) : '');
                             }} else {{
                                 u = apiOrigin + '/drive/v1/files/' + encodeURIComponent(fid);
                             }}
-                            const r = await fetch(u, {{ headers: baseHdrs, credentials: 'include' }});
+                            const r = await fetch(u, exactFi ? {{ headers: baseHdrs }} : {{ headers: baseHdrs, credentials: 'include' }});
                             if (!r.ok) return;
                             const d = await r.json();
                             const fi = d.file_info || d.file || d;
                             let best = fi.web_content_link || '';
                             let w = (fi.image_media_metadata && fi.image_media_metadata.width) || 0;
                             let h = (fi.image_media_metadata && fi.image_media_metadata.height) || 0;
+                            let sz = Number(fi.size || 0) || 0;
                             if (!best && Array.isArray(fi.medias)) {{
                                 let maxH = 0;
                                 for (const m of fi.medias) {{
@@ -1007,7 +1189,7 @@ async fn run_cdp_session(
                                 }}
                             }}
                             if (best && best.startsWith('http')) {{
-                                out[fid] = {{ url: best, width: Number(w || 0), height: Number(h || 0) }};
+                                out[fid] = {{ url: best, width: Number(w || 0), height: Number(h || 0), size: sz }};
                             }}
                         }} catch {{}}
                     }}));
@@ -1016,6 +1198,8 @@ async fn run_cdp_session(
             }})()"#,
             ids_json = ids_json,
             hdrs_json = hdrs_json,
+            exact_fi_flag = exact_fi_flag,
+            tpl_url_json = tpl_url_json,
             origin_json = origin_json,
             share_json = share_json,
             pct_json = pct_json
@@ -1024,7 +1208,7 @@ async fn run_cdp_session(
         if let Ok(res_val) = cdp_call!(
             "Runtime.evaluate",
             json!({ "expression": resolve_js, "returnByValue": true, "awaitPromise": true }),
-            25
+            35
         ) {
             let rv = &res_val["result"]["result"]["value"];
             if rv["hasAuth"].as_bool().unwrap_or(false) {
@@ -1039,11 +1223,15 @@ async fn run_cdp_session(
                                 im.is_thumbnail_only = false;
                                 let rw = hit["width"].as_u64().unwrap_or(0) as u32;
                                 let rh = hit["height"].as_u64().unwrap_or(0) as u32;
+                                let rsz = hit["size"].as_u64().unwrap_or(0);
                                 if rw > 0 {
                                     im.width = rw;
                                 }
                                 if rh > 0 {
                                     im.height = rh;
+                                }
+                                if rsz > 0 {
+                                    im.size_bytes = rsz;
                                 }
                                 fullres_resolved_count += 1;
                             }
@@ -1069,6 +1257,8 @@ async fn run_cdp_session(
                     || lc.includes('spacer')
                     || lc.includes('blank.gif')
                     || lc.includes('/icons/')
+                    || lc.includes('/avatar/')
+                    || lc.includes('lh3.googleusercontent.com/a/')
                     || lc.endsWith('.svg')
                     || lc.endsWith('.ico');
             }};

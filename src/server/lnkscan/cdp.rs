@@ -1,7 +1,7 @@
 //! Lightweight Chromium DevTools Protocol (CDP) deep-scan helper for LnkScan.
 //! Launches the user's installed Chrome/Edge/Brave/CocCoc in `--headless=new` mode on a free port,
-//! optionally reuses the saved login profile, auto-scrolls SPA/lazy-load pages (PikPak/Facebook),
-//! captures final rendered HTML + high-res image URLs + interactive DOM blocks + full-page PNGs.
+//! forces `deviceScaleFactor: 1` for exact 1:1 block-to-screenshot pixel alignment,
+//! auto-scrolls SPA/lazy-load pages, filters junk UI icons, and harvests granular content blocks.
 
 use crate::paths::paths;
 use crate::win_sys::{create_child_job_for_pid, kill_pid, CREATE_NO_WINDOW};
@@ -26,11 +26,26 @@ pub struct VisualBlock {
     pub tag: String,
     pub selector: String,
     pub text: String,
+    #[serde(default)]
+    pub full_text: String,
+    #[serde(default)]
+    pub word_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpImageItem {
+    pub url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub alt: String,
 }
 
 pub struct DeepScanResult {
     pub html: String,
-    pub extra_image_urls: Vec<String>,
+    pub extra_images: Vec<CdpImageItem>,
     pub title: String,
     pub screenshot_png: Option<Vec<u8>>,
     pub page_width: u32,
@@ -49,26 +64,46 @@ fn pick_free_port() -> u16 {
 pub fn list_chromium_browsers() -> Vec<(&'static str, &'static str, PathBuf)> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let pf86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
 
     let defs = [
-        ("chrome", "Google Chrome", vec![
-            format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
-            format!(r"{}\Google\Chrome\Application\chrome.exe", pf86),
-            format!(r"{}\Google\Chrome\Application\chrome.exe", local),
-        ]),
-        ("edge", "Microsoft Edge", vec![
-            format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
-            format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf),
-        ]),
-        ("brave", "Brave", vec![
-            format!(r"{}\BraveSoftware\Brave-Browser\Application\brave.exe", pf),
-            format!(r"{}\BraveSoftware\Brave-Browser\Application\brave.exe", local),
-        ]),
-        ("coccoc", "Cốc Cốc", vec![
-            format!(r"{}\CocCoc\Browser\Application\browser.exe", local),
-            format!(r"{}\CocCoc\Browser\Application\browser.exe", pf),
-        ]),
+        (
+            "chrome",
+            "Google Chrome",
+            vec![
+                format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
+                format!(r"{}\Google\Chrome\Application\chrome.exe", pf86),
+                format!(r"{}\Google\Chrome\Application\chrome.exe", local),
+            ],
+        ),
+        (
+            "edge",
+            "Microsoft Edge",
+            vec![
+                format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
+                format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf),
+            ],
+        ),
+        (
+            "brave",
+            "Brave",
+            vec![
+                format!(r"{}\BraveSoftware\Brave-Browser\Application\brave.exe", pf),
+                format!(
+                    r"{}\BraveSoftware\Brave-Browser\Application\brave.exe",
+                    local
+                ),
+            ],
+        ),
+        (
+            "coccoc",
+            "Cốc Cốc",
+            vec![
+                format!(r"{}\CocCoc\Browser\Application\browser.exe", local),
+                format!(r"{}\CocCoc\Browser\Application\browser.exe", pf),
+            ],
+        ),
     ];
 
     let mut found = Vec::new();
@@ -113,13 +148,15 @@ pub async fn deep_scan_url(
         if saved.is_dir() {
             saved
         } else {
-            let tmp = std::env::temp_dir().join(format!("omnihub_cdp_{}", uuid::Uuid::new_v4().simple()));
+            let tmp = std::env::temp_dir()
+                .join(format!("omnihub_cdp_{}", uuid::Uuid::new_v4().simple()));
             let _ = fs::create_dir_all(&tmp);
             temp_profile = Some(tmp.clone());
             tmp
         }
     } else {
-        let tmp = std::env::temp_dir().join(format!("omnihub_cdp_{}", uuid::Uuid::new_v4().simple()));
+        let tmp =
+            std::env::temp_dir().join(format!("omnihub_cdp_{}", uuid::Uuid::new_v4().simple()));
         let _ = fs::create_dir_all(&tmp);
         temp_profile = Some(tmp.clone());
         tmp
@@ -133,6 +170,7 @@ pub async fn deep_scan_url(
             "--no-default-browser-check",
             "--disable-extensions",
             "--mute-audio",
+            "--force-device-scale-factor=1",
             "--window-size=1280,1800",
             &format!("--remote-debugging-port={}", port),
             &format!("--user-data-dir={}", user_data_dir.display()),
@@ -206,7 +244,12 @@ async fn run_cdp_session(
         (id, msg)
     };
 
-    async fn send_and_wait<S>(ws: &mut S, id: u64, msg: String, timeout_sec: u64) -> Result<Value, String>
+    async fn send_and_wait<S>(
+        ws: &mut S,
+        id: u64,
+        msg: String,
+        timeout_sec: u64,
+    ) -> Result<Value, String>
     where
         S: futures_util::Sink<WsMsg, Error = tokio_tungstenite::tungstenite::Error>
             + futures_util::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>>
@@ -236,15 +279,26 @@ async fn run_cdp_session(
     let _ = send_and_wait(&mut ws, id, m, 5).await;
     let (id, m) = call_cdp("Runtime.enable", json!({}));
     let _ = send_and_wait(&mut ws, id, m, 5).await;
+    // Lock viewport to exact 1280px width with 1:1 DPI scale so screenshot & DOM coords match perfectly
+    let (id, m) = call_cdp(
+        "Emulation.setDeviceMetricsOverride",
+        json!({
+            "width": 1280,
+            "height": 1800,
+            "deviceScaleFactor": 1,
+            "mobile": false
+        }),
+    );
+    let _ = send_and_wait(&mut ws, id, m, 5).await;
 
     let (id, m) = call_cdp("Page.navigate", json!({ "url": target_url }));
     send_and_wait(&mut ws, id, m, 20).await?;
     tokio::time::sleep(Duration::from_millis(2200)).await;
 
-    // Auto-scroll loop to trigger SPA lazy-loading (PikPak, Facebook, webtoons, etc.)
+    // Auto-scroll loop to trigger SPA lazy-loading (PikPak, Facebook, webtoons, news)
     let mut last_height = 0i64;
     let mut stable_ticks = 0u8;
-    for _ in 0..12 {
+    for _ in 0..10 {
         let (id, m) = call_cdp(
             "Runtime.evaluate",
             json!({
@@ -257,7 +311,7 @@ async fn run_cdp_session(
             .ok()
             .and_then(|v| v["result"]["result"]["value"].as_i64())
             .unwrap_or(0);
-        tokio::time::sleep(Duration::from_millis(550)).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
         if h > 0 && h == last_height {
             stable_ticks += 1;
             if stable_ticks >= 2 {
@@ -278,38 +332,73 @@ async fn run_cdp_session(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    // Harvest rendered DOM + highest-res image URLs + semantic blocks for visual region picker
+    // Harvest rendered DOM + clean high-res images + granular semantic/div blocks for Visual Picker
     let harvest_js = format!(
         r#"(() => {{
-            const urls = new Set();
-            const add = (u) => {{
+            const isJunkImg = (u) => {{
+                const lc = String(u || '').toLowerCase();
+                return !lc.startsWith('http')
+                    || lc.includes('rsrc.php')
+                    || lc.includes('fb_icon')
+                    || lc.includes('favicon')
+                    || lc.includes('emoji')
+                    || lc.includes('sprite')
+                    || lc.includes('spacer')
+                    || lc.includes('blank.gif')
+                    || lc.includes('/icons/')
+                    || lc.endsWith('.svg')
+                    || lc.endsWith('.ico');
+            }};
+            const imgMap = new Map();
+            const addImg = (u, w, h, alt) => {{
                 if (!u || typeof u !== 'string') return;
                 const s = u.trim();
-                if (s.startsWith('http://') || s.startsWith('https://')) urls.add(s);
+                if (isJunkImg(s)) return;
+                const pw = Number(w || 0), ph = Number(h || 0);
+                if ((pw > 0 && pw < 160) && (ph > 0 && ph < 160)) return;
+                const prev = imgMap.get(s);
+                if (!prev || (pw * ph) > (prev.width * prev.height)) {{
+                    imgMap.set(s, {{ url: s, width: pw, height: ph, alt: String(alt || '').trim().slice(0, 120) }});
+                }}
             }};
             for (const img of document.querySelectorAll('img')) {{
-                add(img.getAttribute('data-original'));
-                add(img.getAttribute('data-full-src'));
-                add(img.getAttribute('data-src'));
+                const nw = img.naturalWidth || img.width || 0;
+                const nh = img.naturalHeight || img.height || 0;
+                const alt = img.getAttribute('alt') || '';
+                let bestUrl = img.getAttribute('data-original')
+                    || img.getAttribute('data-full-src')
+                    || img.getAttribute('data-lazy-src')
+                    || img.getAttribute('data-src');
                 const ss = img.getAttribute('srcset');
-                if (ss) {{
+                if (!bestUrl && ss) {{
                     const parts = ss.split(',').map(x => x.trim().split(/\s+/)).filter(p => p[0]);
-                    if (parts.length) add(parts[parts.length - 1][0]);
+                    if (parts.length) bestUrl = parts[parts.length - 1][0];
                 }}
-                add(img.currentSrc || img.src);
+                if (!bestUrl) bestUrl = img.currentSrc || img.src;
+                if (bestUrl) {{
+                    try {{ bestUrl = new URL(bestUrl, location.href).href; }} catch {{}}
+                    addImg(bestUrl, nw, nh, alt);
+                }}
             }}
             for (const el of document.querySelectorAll('[style*="background-image"]')) {{
+                const r = el.getBoundingClientRect();
+                if (r.width < 180 && r.height < 180) continue;
                 const bg = el.style.backgroundImage || '';
                 const m = bg.match(/url\(["']?(https?:\/\/[^"')]+)["']?\)/i);
-                if (m) add(m[1]);
+                if (m) addImg(m[1], Math.round(r.width), Math.round(r.height), '');
             }}
+
+            const maxShotH = 6000;
+            const pageW = 1280;
+            const pageH = Math.min(maxShotH, Math.max(document.body ? document.body.scrollHeight : 1800, 900));
+
             const blocks = [];
             if ({want_blocks}) {{
                 const cssPath = (el) => {{
                     if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return '#' + el.id;
                     const parts = [];
                     let cur = el;
-                    for (let d = 0; d < 4 && cur && cur.nodeType === 1 && cur.tagName !== 'HTML'; d++) {{
+                    for (let d = 0; d < 5 && cur && cur.nodeType === 1 && cur.tagName !== 'HTML'; d++) {{
                         let s = cur.tagName.toLowerCase();
                         if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {{ parts.unshift('#' + cur.id); break; }}
                         const parent = cur.parentElement;
@@ -323,31 +412,58 @@ async fn run_cdp_session(
                     return parts.join(' > ');
                 }};
                 const sy = window.scrollY || 0;
+                const seenKeys = new Set();
+                const candidates = document.querySelectorAll('h1,h2,h3,h4,p,blockquote,pre,li,figure,div,section,article');
                 let bid = 0;
-                for (const el of document.querySelectorAll('h1,h2,h3,h4,p,article,section,main,blockquote,pre,div.chapter-c,#chapter-c')) {{
+                for (const el of candidates) {{
+                    const tag = el.tagName.toLowerCase();
+                    if (el.closest('script,style,noscript,svg')) continue;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
                     const r = el.getBoundingClientRect();
-                    if (r.width < 80 || r.height < 16) continue;
-                    const txt = (el.innerText || '').trim().replace(/\s+/g, ' ');
-                    if (txt.length < 12) continue;
+                    const top = r.top + sy;
+                    if (r.width < 60 || r.height < 14 || top >= pageH || top + r.height <= 0) continue;
+                    // For generic containers (div/section/article), only pick if they hold direct text or no granular text-child blocks
+                    if (tag === 'div' || tag === 'section' || tag === 'article') {{
+                        const hasBlockChildren = el.querySelector('p,h1,h2,h3,h4,blockquote,pre,li');
+                        const directTxt = Array.from(el.childNodes)
+                            .filter(n => n.nodeType === 3)
+                            .map(n => n.textContent || '')
+                            .join(' ')
+                            .replace(/\s+/g, ' ')
+                            .trim();
+                        if (hasBlockChildren && directTxt.length < 24) continue;
+                        if (!hasBlockChildren && r.height > 1800 && directTxt.length < 24) continue;
+                    }}
+                    const fullTxt = (el.innerText || '').trim().replace(/\n{{3,}}/g, '\n\n');
+                    const oneLine = fullTxt.replace(/\s+/g, ' ');
+                    if (oneLine.length < 8) continue;
+                    const key = Math.round(r.left/8) + ':' + Math.round(top/8) + ':' + Math.round(r.width/8) + ':' + Math.round(r.height/8);
+                    if (seenKeys.has(key)) continue;
+                    seenKeys.add(key);
+                    const wc = oneLine.split(/\s+/).filter(Boolean).length;
                     blocks.push({{
                         id: ++bid,
-                        x: Math.max(0, r.left),
-                        y: Math.max(0, r.top + sy),
-                        w: r.width,
-                        h: r.height,
-                        tag: el.tagName.toLowerCase(),
+                        x: Math.max(0, Math.min(pageW - 4, r.left)),
+                        y: Math.max(0, Math.min(pageH - 4, top)),
+                        w: Math.max(12, Math.min(pageW - Math.max(0, r.left), r.width)),
+                        h: Math.max(12, Math.min(pageH - Math.max(0, top), r.height)),
+                        tag,
                         selector: cssPath(el),
-                        text: txt.slice(0, 120)
+                        text: oneLine.slice(0, 120),
+                        full_text: fullTxt.slice(0, 12000),
+                        word_count: wc
                     }});
-                    if (blocks.length >= 160) break;
+                    if (blocks.length >= 280) break;
                 }}
+                blocks.sort((a, b) => (a.y - b.y) || (a.x - b.x));
             }}
             return {{
                 title: document.title || '',
                 html: document.documentElement ? document.documentElement.outerHTML : '',
-                images: Array.from(urls).slice(0, {max_img}),
-                pageWidth: Math.max(document.documentElement.scrollWidth || 1280, window.innerWidth || 1280),
-                pageHeight: Math.min(8000, Math.max(document.body ? document.body.scrollHeight : 1800, window.innerHeight || 1800)),
+                images: Array.from(imgMap.values()).slice(0, {max_img}),
+                pageWidth: pageW,
+                pageHeight: pageH,
                 blocks
             }};
         }})()"#,
@@ -365,11 +481,11 @@ async fn run_cdp_session(
     let html = val["html"].as_str().unwrap_or("").to_string();
     let page_width = val["pageWidth"].as_u64().unwrap_or(1280) as u32;
     let page_height = val["pageHeight"].as_u64().unwrap_or(1800) as u32;
-    let extra_image_urls: Vec<String> = val["images"]
+    let extra_images: Vec<CdpImageItem> = val["images"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
+                .filter_map(|x| serde_json::from_value::<CdpImageItem>(x.clone()).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -393,8 +509,8 @@ async fn run_cdp_session(
                 "clip": {
                     "x": 0,
                     "y": 0,
-                    "width": page_width.min(1600),
-                    "height": page_height.min(6000),
+                    "width": page_width,
+                    "height": page_height,
                     "scale": 1
                 }
             }),
@@ -411,7 +527,7 @@ async fn run_cdp_session(
 
     Ok(DeepScanResult {
         html,
-        extra_image_urls,
+        extra_images,
         title,
         screenshot_png,
         page_width,

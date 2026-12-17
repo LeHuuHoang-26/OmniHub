@@ -92,22 +92,36 @@ export function initLnkScan(_ctx) {
     return url;
   }
 
-  // Interactive Visual Picker state
+  // Interactive Visual Picker state (4 flexible modes: range | blocks | lasso | box)
   const picker = {
     itemIndex: -1,
     token: "",
     host: "",
-    mode: "from-here",
-    pageWidth: 1080,
-    pageHeight: 1200,
+    mode: "range",
+    pageWidth: 1280,
+    pageHeight: 1800,
     blocks: [],
     selectedBlockIds: new Set(),
+    baseSelectedIds: new Set(),
+    startBlockId: null,
+    endBlockId: null,
     startSelector: "",
     endSelector: "",
-    cropBox: null,
+    cropBox: null, // { left, top, right, bottom } in 0..1
+    polygon: [],   // [[rx, ry], ...] in 0..1
     dragging: false,
+    dragOp: null,  // "lasso" | "draw" | "move" | "nw"|"n"|"ne"|"e"|"se"|"s"|"sw"|"w"
+    dragModifier: "replace", // "replace" | "add" | "sub"
     dragStartX: 0,
     dragStartY: 0,
+    dragOrigBox: null,
+  };
+
+  const PICKER_HINTS = {
+    range: "Bấm khối bắt đầu để chọn từ đó trở xuống; bấm thêm khối kết thúc để cắt gọn phần dưới. Bấm lần 3 để chọn lại.",
+    blocks: "Bấm từng đoạn / khối để chọn hoặc bỏ chọn độc lập (dễ bỏ qua quảng cáo nằm xen giữa bài viết).",
+    lasso: "Giữ chuột trái khoanh tự do vùng bất kỳ (hình tròn, đường cong, đa giác). Giữ Shift để cộng thêm, Alt để trừ bớt.",
+    box: "Kéo vẽ khung, sau đó kéo 8 chấm góc/cạnh để chỉnh kích thước hoặc kéo ruột khung để di chuyển. Giữ Shift cộng thêm, Alt trừ bớt.",
   };
 
   // --- Shared Lightbox helpers (#fbLightbox) ---
@@ -524,12 +538,154 @@ export function initLnkScan(_ctx) {
     $("#lnkMdModal")?.classList.add("hidden");
   }
 
-  // --- Interactive Visual Region Picker Modal (#lnkPickerModal) ---
-  function renderPickerOverlay() {
-    const overlay = $("#lnkPickerOverlay");
+  // --- Interactive 4-Mode Visual Region Picker Modal (#lnkPickerModal) ---
+  function pointInPolygonNorm(px, py, poly) {
+    if (!Array.isArray(poly) || poly.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i][0], yi = poly[i][1];
+      const xj = poly[j][0], yj = poly[j][1];
+      const intersect = (yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function blockHitsPolygon(b, poly) {
+    if (!poly || poly.length < 3) return false;
+    const pw = Math.max(1, picker.pageWidth);
+    const ph = Math.max(1, picker.pageHeight);
+    const x0 = b.x / pw;
+    const y0 = b.y / ph;
+    const x1 = (b.x + b.w) / pw;
+    const y1 = (b.y + b.h) / ph;
+    const cx = (x0 + x1) * 0.5;
+    const cy = (y0 + y1) * 0.5;
+    // Check center & 4 inset corners
+    const pts = [
+      [cx, cy],
+      [x0 + (x1 - x0) * 0.15, y0 + (y1 - y0) * 0.15],
+      [x1 - (x1 - x0) * 0.15, y0 + (y1 - y0) * 0.15],
+      [x0 + (x1 - x0) * 0.15, y1 - (y1 - y0) * 0.15],
+      [x1 - (x1 - x0) * 0.15, y1 - (y1 - y0) * 0.15],
+    ];
+    for (const [px, py] of pts) {
+      if (pointInPolygonNorm(px, py, poly)) return true;
+    }
+    // Also check if any polygon vertex lies inside the block's bbox (for tall blocks)
+    for (const [vx, vy] of poly) {
+      if (vx >= x0 && vx <= x1 && vy >= y0 && vy <= y1) return true;
+    }
+    return false;
+  }
+
+  function blockHitsCropBox(b, box) {
+    if (!box) return false;
+    const pw = Math.max(1, picker.pageWidth);
+    const ph = Math.max(1, picker.pageHeight);
+    const bx0 = b.x / pw;
+    const by0 = b.y / ph;
+    const bx1 = (b.x + b.w) / pw;
+    const by1 = (b.y + b.h) / ph;
+    return bx0 < box.right && bx1 > box.left && by0 < box.bottom && by1 > box.top;
+  }
+
+  function applySelectionWithModifier(hitIds, modifier) {
+    if (modifier === "add") {
+      picker.selectedBlockIds = new Set(picker.baseSelectedIds);
+      for (const id of hitIds) picker.selectedBlockIds.add(id);
+    } else if (modifier === "sub") {
+      picker.selectedBlockIds = new Set(picker.baseSelectedIds);
+      for (const id of hitIds) picker.selectedBlockIds.delete(id);
+    } else {
+      picker.selectedBlockIds = new Set(hitIds);
+    }
+  }
+
+  function syncPickerBoxVisual() {
+    const dragBoxEl = $("#lnkPickerDragBox");
+    if (!dragBoxEl) return;
+    const b = picker.cropBox;
+    if (!b || picker.mode !== "box") {
+      dragBoxEl.classList.add("hidden");
+      return;
+    }
+    const w = Math.max(0, b.right - b.left);
+    const h = Math.max(0, b.bottom - b.top);
+    if (w < 0.005 || h < 0.005) {
+      dragBoxEl.classList.add("hidden");
+      return;
+    }
+    dragBoxEl.style.left = `${(b.left * 100).toFixed(3)}%`;
+    dragBoxEl.style.top = `${(b.top * 100).toFixed(3)}%`;
+    dragBoxEl.style.width = `${(w * 100).toFixed(3)}%`;
+    dragBoxEl.style.height = `${(h * 100).toFixed(3)}%`;
+    dragBoxEl.classList.remove("hidden");
+  }
+
+  function syncPickerLassoVisual() {
+    const svg = $("#lnkPickerLassoSvg");
+    const polyEl = $("#lnkPickerLassoPoly");
+    const lineEl = $("#lnkPickerLassoLine");
+    if (!svg || !polyEl || !lineEl) return;
+    if (picker.mode !== "lasso" || !picker.polygon || picker.polygon.length < 2) {
+      svg.classList.add("hidden");
+      polyEl.setAttribute("points", "");
+      lineEl.setAttribute("points", "");
+      return;
+    }
+    const ptsStr = picker.polygon
+      .map(([rx, ry]) => `${(rx * 100).toFixed(2)},${(ry * 100).toFixed(2)}`)
+      .join(" ");
+    lineEl.setAttribute("points", ptsStr);
+    polyEl.setAttribute("points", picker.polygon.length >= 3 ? ptsStr : "");
+    svg.classList.remove("hidden");
+  }
+
+  function updatePickerStatsOnly() {
     const stats = $("#lnkPickerStats");
     const applyBtn = $("#lnkPickerApplyBtn");
+    let words = 0;
+    for (const b of picker.blocks) {
+      if (picker.selectedBlockIds.has(b.id)) {
+        words += Number(b.word_count || 0) || String(b.text || "").trim().split(/\s+/).filter(Boolean).length;
+      }
+    }
+    const count = picker.selectedBlockIds.size;
+    const ready = count > 0 || Boolean(picker.startSelector) || Boolean(picker.cropBox) || picker.polygon.length >= 3;
+    if (stats) {
+      if (count > 0) {
+        stats.textContent = `Đã chọn ${count} khối (~${words} từ)`;
+      } else if (ready) {
+        stats.textContent = "Đã khoanh vùng tùy chọn";
+      } else {
+        stats.textContent = "Chưa chọn vùng";
+      }
+      stats.classList.toggle("ok", ready);
+    }
+    if (applyBtn) applyBtn.disabled = !ready;
+  }
+
+  function syncPickerBlockClasses() {
+    const overlay = $("#lnkPickerOverlay");
     if (!overlay) return;
+    overlay.querySelectorAll(".lnk-pick-block").forEach((el) => {
+      const id = Number(el.dataset.blockId);
+      el.classList.toggle("selected", picker.selectedBlockIds.has(id));
+      el.classList.toggle("is-start", picker.mode === "range" && picker.startBlockId === id);
+      el.classList.toggle("is-end", picker.mode === "range" && picker.endBlockId === id);
+    });
+    updatePickerStatsOnly();
+  }
+
+  function renderPickerOverlay() {
+    const overlay = $("#lnkPickerOverlay");
+    const canvas = $("#lnkPickerCanvas");
+    const hintEl = $("#lnkPickerHint");
+    if (!overlay) return;
+
+    if (canvas) canvas.dataset.mode = picker.mode;
+    if (hintEl) hintEl.textContent = PICKER_HINTS[picker.mode] || PICKER_HINTS.range;
 
     const pw = Math.max(1, picker.pageWidth);
     const ph = Math.max(1, picker.pageHeight);
@@ -541,29 +697,32 @@ export function initLnkScan(_ctx) {
         const wPct = ((b.w / pw) * 100).toFixed(2);
         const hPct = ((b.h / ph) * 100).toFixed(2);
         const sel = picker.selectedBlockIds.has(b.id) ? "selected" : "";
-        return `<div class="lnk-pick-block ${sel}" data-block-id="${b.id}" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;" title="${esc(b.text || b.tag)}"></div>`;
+        const isStart = picker.mode === "range" && picker.startBlockId === b.id ? "is-start" : "";
+        const isEnd = picker.mode === "range" && picker.endBlockId === b.id ? "is-end" : "";
+        return `<div class="lnk-pick-block ${sel} ${isStart} ${isEnd}" data-block-id="${b.id}" style="left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;" title="${esc(b.text || b.tag)}"></div>`;
       })
       .join("");
-
-    const count = picker.selectedBlockIds.size;
-    const ready = count > 0 || Boolean(picker.startSelector);
-    if (stats) {
-      stats.textContent = ready ? `Đã chọn ${count} khối nội dung` : "Chưa chọn vùng";
-      stats.classList.toggle("ok", ready);
-    }
-    if (applyBtn) applyBtn.disabled = !ready;
 
     $$("#lnkPickerModeGroup .lnk-filter-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.pickMode === picker.mode);
     });
+
+    syncPickerBoxVisual();
+    syncPickerLassoVisual();
+    updatePickerStatsOnly();
   }
 
   function resetPickerSelection() {
     picker.selectedBlockIds.clear();
+    picker.baseSelectedIds.clear();
+    picker.startBlockId = null;
+    picker.endBlockId = null;
     picker.startSelector = "";
     picker.endSelector = "";
     picker.cropBox = null;
-    $("#lnkPickerDragBox")?.classList.add("hidden");
+    picker.polygon = [];
+    picker.dragging = false;
+    picker.dragOp = null;
     renderPickerOverlay();
   }
 
@@ -600,8 +759,8 @@ export function initLnkScan(_ctx) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token: item.token }),
       });
-      picker.pageWidth = Math.max(1, Number(snap.width || 1080));
-      picker.pageHeight = Math.max(1, Number(snap.height || 1200));
+      picker.pageWidth = Math.max(1, Number(snap.width || 1280));
+      picker.pageHeight = Math.max(1, Number(snap.height || 1800));
       picker.blocks = Array.isArray(snap.blocks) ? snap.blocks : [];
       img.onload = () => {
         loader?.classList.add("hidden");
@@ -638,26 +797,76 @@ export function initLnkScan(_ctx) {
         }
       }
     }
+    // Nearest-row fallback within 20px vertically if user clicked tiny gap between paragraphs
+    if (!best && picker.blocks.length > 0) {
+      let bestDist = 24;
+      for (const b of picker.blocks) {
+        if (px >= b.x - 16 && px <= b.x + b.w + 16) {
+          const dy = py < b.y ? b.y - py : py > b.y + b.h ? py - (b.y + b.h) : 0;
+          if (dy < bestDist) {
+            bestDist = dy;
+            best = b;
+          }
+        }
+      }
+    }
     return best;
   }
 
-  function selectFromBlockDownward(block) {
+  function selectRangeBlock(block) {
     if (!block) return;
-    picker.selectedBlockIds.clear();
-    picker.startSelector = block.selector;
+    const startBlk = picker.startBlockId != null ? picker.blocks.find((b) => b.id === picker.startBlockId) : null;
+    // 2nd click sets end block if it is below start and no end block yet
+    if (startBlk && picker.endBlockId == null && block.id !== startBlk.id && block.y >= startBlk.y - 4) {
+      picker.endBlockId = block.id;
+      picker.endSelector = block.selector || "";
+      const yMin = startBlk.y - 4;
+      const yMax = block.y + block.h + 4;
+      picker.selectedBlockIds.clear();
+      for (const b of picker.blocks) {
+        const midY = b.y + b.h * 0.5;
+        if (midY >= yMin && midY <= yMax) {
+          picker.selectedBlockIds.add(b.id);
+        }
+      }
+      picker.cropBox = {
+        left: 0.0,
+        top: Math.max(0.0, yMin / picker.pageHeight),
+        right: 1.0,
+        bottom: Math.min(1.0, yMax / picker.pageHeight),
+      };
+      syncPickerBlockClasses();
+      return;
+    }
+
+    // 1st click (or restart): select from clicked block downward
+    picker.startBlockId = block.id;
+    picker.endBlockId = null;
+    picker.startSelector = block.selector || "";
     picker.endSelector = "";
-    picker.cropBox = {
-      left: 0.0,
-      top: Math.max(0.0, (block.y - 10) / picker.pageHeight),
-      right: 1.0,
-      bottom: 1.0,
-    };
+    picker.selectedBlockIds.clear();
     for (const b of picker.blocks) {
-      if (b.y >= block.y - 2) {
+      if (b.y >= block.y - 4) {
         picker.selectedBlockIds.add(b.id);
       }
     }
-    renderPickerOverlay();
+    picker.cropBox = {
+      left: 0.0,
+      top: Math.max(0.0, (block.y - 8) / picker.pageHeight),
+      right: 1.0,
+      bottom: 1.0,
+    };
+    syncPickerBlockClasses();
+  }
+
+  function toggleSingleBlock(block) {
+    if (!block) return;
+    if (picker.selectedBlockIds.has(block.id)) {
+      picker.selectedBlockIds.delete(block.id);
+    } else {
+      picker.selectedBlockIds.add(block.id);
+    }
+    syncPickerBlockClasses();
   }
 
   async function applyPickedRegion() {
@@ -669,12 +878,11 @@ export function initLnkScan(_ctx) {
       applyBtn.textContent = "Đang lọc...";
     }
     try {
+      const selectedIds = Array.from(picker.selectedBlockIds);
       const selectors = [];
-      if (picker.mode === "box" && picker.selectedBlockIds.size > 0) {
-        for (const b of picker.blocks) {
-          if (picker.selectedBlockIds.has(b.id) && !selectors.includes(b.selector)) {
-            selectors.push(b.selector);
-          }
+      for (const b of picker.blocks) {
+        if (picker.selectedBlockIds.has(b.id) && b.selector && !selectors.includes(b.selector)) {
+          selectors.push(b.selector);
         }
       }
       const res = await reqJson("/api/lnkscan/apply-region", {
@@ -682,10 +890,14 @@ export function initLnkScan(_ctx) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           token: picker.token,
+          selected_block_ids: selectedIds,
           selectors,
-          start_selector: picker.mode === "from-here" ? picker.startSelector : "",
-          end_selector: picker.endSelector,
+          start_selector: picker.mode === "range" ? picker.startSelector : "",
+          end_selector: picker.mode === "range" ? picker.endSelector : "",
           crop_box: picker.cropBox,
+          polygon: picker.mode === "lasso" ? picker.polygon : [],
+          page_width: picker.pageWidth,
+          page_height: picker.pageHeight,
           save_for_domain: !!$("#lnkPickerSaveDomainChk")?.checked,
         }),
       });
@@ -1680,7 +1892,7 @@ export function initLnkScan(_ctx) {
     }).catch((e) => toast(e.message, "err"));
   });
 
-  // Visual Picker interactions
+  // Visual Picker interactions (4 flexible modes: range, blocks, lasso, box)
   $("#lnkPickerCloseBtn")?.addEventListener("click", closeVisualPicker);
   $("#lnkPickerModal")?.addEventListener("click", (ev) => {
     if (ev.target && ev.target.id === "lnkPickerModal") closeVisualPicker();
@@ -1690,19 +1902,61 @@ export function initLnkScan(_ctx) {
   $("#lnkPickerModeGroup")?.addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-pick-mode]");
     if (!btn) return;
-    picker.mode = btn.dataset.pickMode || "from-here";
-    resetPickerSelection();
+    const nextMode = btn.dataset.pickMode || "range";
+    if (nextMode === picker.mode) return;
+    picker.mode = nextMode;
+    // Keep selectedBlockIds when switching between blocks/lasso/box so user can refine smoothly!
+    picker.dragging = false;
+    picker.dragOp = null;
+    if (nextMode !== "box") picker.cropBox = null;
+    if (nextMode !== "lasso") picker.polygon = [];
+    if (nextMode !== "range") {
+      picker.startBlockId = null;
+      picker.endBlockId = null;
+    }
+    renderPickerOverlay();
   });
 
   const canvasEl = $("#lnkPickerCanvas");
   const dragBoxEl = $("#lnkPickerDragBox");
-  canvasEl?.addEventListener("mousemove", (ev) => {
-    if (picker.mode !== "from-here" || picker.dragging) return;
+
+  function getCanvasRatio(ev) {
+    if (!canvasEl) return null;
     const rect = canvasEl.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const rx = (ev.clientX - rect.left) / rect.width;
-    const ry = (ev.clientY - rect.top) / rect.height;
-    const hoverBlk = findBlockAtRatio(rx, ry);
+    if (!rect.width || !rect.height) return null;
+    return {
+      rx: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+      ry: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
+    };
+  }
+
+  function recomputeBoxSelection() {
+    if (!picker.cropBox) return;
+    const hit = [];
+    for (const b of picker.blocks) {
+      if (blockHitsCropBox(b, picker.cropBox)) hit.push(b.id);
+    }
+    applySelectionWithModifier(hit, picker.dragModifier);
+    syncPickerBoxVisual();
+    syncPickerBlockClasses();
+  }
+
+  function recomputeLassoSelection() {
+    if (!picker.polygon || picker.polygon.length < 3) return;
+    const hit = [];
+    for (const b of picker.blocks) {
+      if (blockHitsPolygon(b, picker.polygon)) hit.push(b.id);
+    }
+    applySelectionWithModifier(hit, picker.dragModifier);
+    syncPickerLassoVisual();
+    syncPickerBlockClasses();
+  }
+
+  canvasEl?.addEventListener("mousemove", (ev) => {
+    if (picker.dragging || (picker.mode !== "range" && picker.mode !== "blocks")) return;
+    const pos = getCanvasRatio(ev);
+    if (!pos) return;
+    const hoverBlk = findBlockAtRatio(pos.rx, pos.ry);
     $$("#lnkPickerOverlay .lnk-pick-block.hover").forEach((el) => el.classList.remove("hover"));
     if (hoverBlk) {
       const domBlk = canvasEl.querySelector(`[data-block-id="${hoverBlk.id}"]`);
@@ -1712,74 +1966,141 @@ export function initLnkScan(_ctx) {
 
   canvasEl?.addEventListener("mousedown", (ev) => {
     if (ev.button !== 0) return;
-    const rect = canvasEl.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-    if (picker.mode === "from-here") {
-      selectFromBlockDownward(findBlockAtRatio(rx, ry));
+    const pos = getCanvasRatio(ev);
+    if (!pos) return;
+
+    if (picker.mode === "range") {
+      selectRangeBlock(findBlockAtRatio(pos.rx, pos.ry));
       return;
     }
-    picker.dragging = true;
-    picker.dragStartX = rx;
-    picker.dragStartY = ry;
-    if (dragBoxEl) {
-      dragBoxEl.style.left = `${(rx * 100).toFixed(2)}%`;
-      dragBoxEl.style.top = `${(ry * 100).toFixed(2)}%`;
-      dragBoxEl.style.width = "0%";
-      dragBoxEl.style.height = "0%";
-      dragBoxEl.classList.remove("hidden");
+    if (picker.mode === "blocks") {
+      toggleSingleBlock(findBlockAtRatio(pos.rx, pos.ry));
+      return;
+    }
+
+    picker.dragModifier = ev.altKey ? "sub" : ev.shiftKey ? "add" : "replace";
+    picker.baseSelectedIds = new Set(picker.selectedBlockIds);
+    picker.dragStartX = pos.rx;
+    picker.dragStartY = pos.ry;
+
+    if (picker.mode === "lasso") {
+      ev.preventDefault();
+      picker.dragging = true;
+      picker.dragOp = "lasso";
+      picker.polygon = [[pos.rx, pos.ry]];
+      syncPickerLassoVisual();
+      return;
+    }
+
+    if (picker.mode === "box") {
+      ev.preventDefault();
+      const handleEl = ev.target.closest?.(".lnk-box-handle");
+      if (handleEl && picker.cropBox) {
+        picker.dragging = true;
+        picker.dragOp = handleEl.dataset.dir || "se";
+        picker.dragOrigBox = { ...picker.cropBox };
+        return;
+      }
+      if (dragBoxEl && !dragBoxEl.classList.contains("hidden") && ev.target === dragBoxEl && picker.cropBox) {
+        picker.dragging = true;
+        picker.dragOp = "move";
+        picker.dragOrigBox = { ...picker.cropBox };
+        return;
+      }
+      // Start drawing a brand new resizable box
+      picker.dragging = true;
+      picker.dragOp = "draw";
+      picker.cropBox = { left: pos.rx, top: pos.ry, right: pos.rx, bottom: pos.ry };
+      syncPickerBoxVisual();
     }
   });
 
   window.addEventListener("mousemove", (ev) => {
-    if (!picker.dragging || !canvasEl || !dragBoxEl) return;
-    const rect = canvasEl.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-    const x0 = Math.min(picker.dragStartX, rx);
-    const y0 = Math.min(picker.dragStartY, ry);
-    const x1 = Math.max(picker.dragStartX, rx);
-    const y1 = Math.max(picker.dragStartY, ry);
-    dragBoxEl.style.left = `${(x0 * 100).toFixed(2)}%`;
-    dragBoxEl.style.top = `${(y0 * 100).toFixed(2)}%`;
-    dragBoxEl.style.width = `${((x1 - x0) * 100).toFixed(2)}%`;
-    dragBoxEl.style.height = `${((y1 - y0) * 100).toFixed(2)}%`;
+    if (!picker.dragging || !canvasEl) return;
+    const pos = getCanvasRatio(ev);
+    if (!pos) return;
+
+    if (picker.dragOp === "lasso") {
+      const last = picker.polygon[picker.polygon.length - 1];
+      const dx = pos.rx - last[0];
+      const dy = pos.ry - last[1];
+      if (dx * dx + dy * dy >= 0.000018) {
+        picker.polygon.push([pos.rx, pos.ry]);
+        if (picker.polygon.length >= 3) {
+          recomputeLassoSelection();
+        } else {
+          syncPickerLassoVisual();
+        }
+      }
+      return;
+    }
+
+    if (picker.dragOp === "draw") {
+      picker.cropBox = {
+        left: Math.min(picker.dragStartX, pos.rx),
+        top: Math.min(picker.dragStartY, pos.ry),
+        right: Math.max(picker.dragStartX, pos.rx),
+        bottom: Math.max(picker.dragStartY, pos.ry),
+      };
+      recomputeBoxSelection();
+      return;
+    }
+
+    if (picker.dragOp === "move" && picker.dragOrigBox) {
+      const orig = picker.dragOrigBox;
+      const bw = orig.right - orig.left;
+      const bh = orig.bottom - orig.top;
+      const dx = pos.rx - picker.dragStartX;
+      const dy = pos.ry - picker.dragStartY;
+      const left = Math.max(0, Math.min(1 - bw, orig.left + dx));
+      const top = Math.max(0, Math.min(1 - bh, orig.top + dy));
+      picker.cropBox = { left, top, right: left + bw, bottom: top + bh };
+      recomputeBoxSelection();
+      return;
+    }
+
+    // 8-handle resize ("nw", "n", "ne", "e", "se", "s", "sw", "w")
+    if (picker.dragOrigBox && picker.dragOp) {
+      const orig = picker.dragOrigBox;
+      const dir = picker.dragOp;
+      let { left, top, right, bottom } = orig;
+      const minSize = 0.015;
+      if (dir.includes("w")) left = Math.max(0, Math.min(right - minSize, pos.rx));
+      if (dir.includes("e")) right = Math.min(1, Math.max(left + minSize, pos.rx));
+      if (dir.includes("n")) top = Math.max(0, Math.min(bottom - minSize, pos.ry));
+      if (dir.includes("s")) bottom = Math.min(1, Math.max(top + minSize, pos.ry));
+      picker.cropBox = { left, top, right, bottom };
+      recomputeBoxSelection();
+    }
   });
 
   window.addEventListener("mouseup", (ev) => {
     if (!picker.dragging || !canvasEl) return;
+    const op = picker.dragOp;
     picker.dragging = false;
-    const rect = canvasEl.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-    const x0 = Math.min(picker.dragStartX, rx) * picker.pageWidth;
-    const y0 = Math.min(picker.dragStartY, ry) * picker.pageHeight;
-    const x1 = Math.max(picker.dragStartX, rx) * picker.pageWidth;
-    const y1 = Math.max(picker.dragStartY, ry) * picker.pageHeight;
-    if (x1 - x0 < 12 || y1 - y0 < 12) {
-      dragBoxEl?.classList.add("hidden");
+    picker.dragOp = null;
+    picker.dragOrigBox = null;
+
+    if (op === "lasso") {
+      if (picker.polygon.length < 3) {
+        picker.polygon = [];
+        syncPickerLassoVisual();
+        return;
+      }
+      recomputeLassoSelection();
       return;
     }
-    picker.selectedBlockIds.clear();
-    picker.startSelector = "";
-    picker.endSelector = "";
-    picker.cropBox = {
-      left: Math.min(picker.dragStartX, rx),
-      top: Math.min(picker.dragStartY, ry),
-      right: Math.max(picker.dragStartX, rx),
-      bottom: Math.max(picker.dragStartY, ry),
-    };
-    for (const b of picker.blocks) {
-      const overlapX = b.x < x1 && b.x + b.w > x0;
-      const overlapY = b.y < y1 && b.y + b.h > y0;
-      if (overlapX && overlapY) {
-        picker.selectedBlockIds.add(b.id);
+
+    if (op === "draw" && picker.cropBox) {
+      const bw = (picker.cropBox.right - picker.cropBox.left) * picker.pageWidth;
+      const bh = (picker.cropBox.bottom - picker.cropBox.top) * picker.pageHeight;
+      if (bw < 10 || bh < 10) {
+        picker.cropBox = null;
+        syncPickerBoxVisual();
+        return;
       }
+      recomputeBoxSelection();
     }
-    renderPickerOverlay();
   });
 
   // Lightbox bindings (smooth pan & zoom)

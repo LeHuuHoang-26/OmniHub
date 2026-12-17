@@ -1,7 +1,9 @@
 //! Native Rust LnkScan module (/api/lnkscan/*):
-//! HTML/Article/Markdown/Image/Video scanner aligned 100% with `web/js/lnkscan.js`,
-//! high-res image proxy with Referer & live resolution/format transcoder (`image` crate),
-//! Chromium auth profile manager, visual region picker, and async export queue.
+//! - Video metadata & playable stream probe via `yt-dlp --dump-single-json` (YouTube, Facebook `/share/v`, TikTok, IG, X...)
+//! - Readability + `<br>`-div article extractor with boilerplate stripping & automatic CDP headless fallback
+//! - Smart image filtering (drops favicons/logos/sprites/icons), CDN deduplication, and live resize/format proxy
+//! - HTTP Range video preview proxy (`kind=video` & `kind=video_hd`)
+//! - 4-mode Visual Region Picker (`selected_block_ids`, `start..end`, `selectors`, `crop_box`, `polygon`)
 
 pub mod cdp;
 
@@ -9,15 +11,17 @@ use crate::config::{atomic_write_json, get_dir_size_bytes};
 use crate::paths::{default_downloads_subdir, find_deno, find_ytdlp, paths};
 use crate::state::AppState;
 use crate::win_sys::{open_in_explorer, CREATE_NO_WINDOW};
+use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use cdp::VisualBlock;
 use image::imageops::FilterType;
 use image::{GenericImageView, ImageFormat};
 use regex::Regex;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -47,7 +51,9 @@ pub struct LnkScanConfig {
 impl Default for LnkScanConfig {
     fn default() -> Self {
         Self {
-            download_dir: default_downloads_subdir("LnkScan").to_string_lossy().to_string(),
+            download_dir: default_downloads_subdir("LnkScan")
+                .to_string_lossy()
+                .to_string(),
             quality: "best".to_string(),
             image_quality: "original".to_string(),
             image_format: "original".to_string(),
@@ -67,6 +73,8 @@ pub struct LnkPhotoItem {
     pub index: usize,
     pub url: String,
     pub alt: String,
+    pub width: u32,
+    pub height: u32,
     pub preview_url: String,
     pub full_url: String,
 }
@@ -100,9 +108,11 @@ pub struct ScannedEntry {
     pub photos: Vec<LnkPhotoItem>,
     pub videos: Vec<String>,
     pub direct_video_url: String,
+    pub direct_video_hd_url: String,
     pub duration: Option<f64>,
     pub article: Option<LnkArticleData>,
     pub raw_html: String,
+    pub visual_blocks: Vec<VisualBlock>,
     pub deep_scanned: bool,
     pub used_auth_profile: bool,
     pub domain_rule_active: bool,
@@ -224,7 +234,9 @@ impl LnkScanState {
             }
         }
         if urls.is_empty() {
-            return Err("Không tìm thấy đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).".to_string());
+            return Err(
+                "Không tìm thấy đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).".to_string(),
+            );
         }
 
         let cfg = self.load_config();
@@ -234,7 +246,7 @@ impl LnkScanState {
         let mut items = Vec::new();
         for url in urls {
             match self
-                .scan_single_url(&url, deep_scan, eff_auth, &eff_browser, max_images)
+                .scan_single_url(&url, deep_scan, eff_auth, &eff_browser, &cfg.cookies_file, max_images)
                 .await
             {
                 Ok(item_json) => items.push(item_json),
@@ -268,12 +280,150 @@ impl LnkScanState {
         Ok(json!({ "items": items, "count": items.len() }))
     }
 
+    async fn probe_video_with_ytdlp(
+        &self,
+        raw_url: &str,
+        cookies_file: &str,
+    ) -> Result<YtdlpProbeInfo, String> {
+        let ytdlp = match find_ytdlp() {
+            Some(p) => p,
+            None => ensure_ytdlp_downloaded(&self.http).await?,
+        };
+        let mut cmd = Command::new(ytdlp);
+        cmd.args([
+            "--dump-single-json",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout",
+            "15",
+        ]);
+        if !cookies_file.trim().is_empty() && PathBuf::from(cookies_file.trim()).is_file() {
+            cmd.args(["--cookies", cookies_file.trim()]);
+        }
+        cmd.arg(raw_url).creation_flags(CREATE_NO_WINDOW);
+        if let Some(deno) = find_deno() {
+            if let Some(d) = deno.parent() {
+                let cp = std::env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", format!("{};{}", d.display(), cp));
+            }
+        }
+        let out = tokio::time::timeout(std::time::Duration::from_secs(28), cmd.output())
+            .await
+            .map_err(|_| "yt-dlp hết thời gian phân tích video.".to_string())?
+            .map_err(|e| format!("Không chạy được yt-dlp: {}", e))?;
+
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "yt-dlp không trích xuất được thông tin video.".to_string()
+            } else {
+                err.chars().take(240).collect()
+            });
+        }
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("Dữ liệu yt-dlp không hợp lệ: {}", e))?;
+
+        let title = v["title"]
+            .as_str()
+            .or_else(|| v["fulltitle"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let description = v["description"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(500)
+            .collect();
+        let duration = v["duration"].as_f64();
+        let mut thumb = v["thumbnail"].as_str().unwrap_or("").trim().to_string();
+        if let Some(arr) = v["thumbnails"].as_array() {
+            if let Some(best_t) = arr
+                .iter()
+                .filter_map(|t| {
+                    let u = t["url"].as_str()?;
+                    if is_junk_image_url(u) {
+                        return None;
+                    }
+                    let area = t["width"].as_u64().unwrap_or(0) * t["height"].as_u64().unwrap_or(0);
+                    Some((area, u.to_string()))
+                })
+                .max_by_key(|(a, _)| *a)
+            {
+                if best_t.0 > 0 || thumb.is_empty() {
+                    thumb = best_t.1;
+                }
+            }
+        }
+
+        // Pick best progressive MP4 (with both video+audio) for SD preview (<=720p) and HD preview
+        let mut sd_url = String::new();
+        let mut sd_h = 0u64;
+        let mut hd_url = String::new();
+        let mut hd_h = 0u64;
+
+        if let Some(fmts) = v["formats"].as_array() {
+            for f in fmts {
+                let Some(u) = f["url"].as_str() else { continue; };
+                if !u.starts_with("http") {
+                    continue;
+                }
+                let ext = f["ext"].as_str().unwrap_or("").to_lowercase();
+                let proto = f["protocol"].as_str().unwrap_or("").to_lowercase();
+                let vcodec = f["vcodec"].as_str().unwrap_or("unknown");
+                let acodec = f["acodec"].as_str().unwrap_or("unknown");
+                if vcodec == "none" || acodec == "none" {
+                    continue;
+                }
+                if proto.contains("m3u8") || proto.contains("dash") {
+                    continue;
+                }
+                if ext != "mp4" && ext != "webm" {
+                    continue;
+                }
+                let h = f["height"].as_u64().unwrap_or(480);
+                if h > hd_h {
+                    hd_h = h;
+                    hd_url = u.to_string();
+                }
+                if h <= 720 && h >= sd_h {
+                    sd_h = h;
+                    sd_url = u.to_string();
+                }
+            }
+        }
+        if sd_url.is_empty() {
+            sd_url = hd_url.clone();
+        }
+        if sd_url.is_empty() {
+            if let Some(direct) = v["url"].as_str() {
+                if direct.starts_with("http") && !direct.contains(".m3u8") {
+                    sd_url = direct.to_string();
+                }
+            }
+        }
+        if hd_url == sd_url {
+            hd_url.clear();
+        }
+
+        Ok(YtdlpProbeInfo {
+            title,
+            description,
+            duration,
+            thumbnail: thumb,
+            sd_url,
+            hd_url,
+        })
+    }
+
     async fn scan_single_url(
         &self,
         raw_url: &str,
         deep_scan: bool,
         use_auth_profile: bool,
         preferred_browser: &str,
+        cookies_file: &str,
         max_images: usize,
     ) -> Result<Value, String> {
         let parsed = Url::parse(raw_url).map_err(|e| format!("URL không hợp lệ: {}", e))?;
@@ -283,122 +433,159 @@ impl LnkScanState {
         let rules = self.load_domain_rules();
         let domain_rule = rules.get(&host).cloned();
 
-        // Fast oEmbed metadata helper for YouTube links when not deep-scanning
-        if !deep_scan && source_kind == "YouTube" {
-            let mut title = raw_url.to_string();
-            let mut thumb = String::new();
-            let mut author = String::new();
-            let oembed_url = format!(
-                "https://www.youtube.com/oembed?url={}&format=json",
-                urlencoding_simple(raw_url)
-            );
-            if let Ok(r) = self.http.get(&oembed_url).send().await {
-                if let Ok(v) = r.json::<Value>().await {
-                    if let Some(t) = v["title"].as_str() {
-                        title = t.to_string();
-                    }
-                    if let Some(th) = v["thumbnail_url"].as_str() {
-                        thumb = th.to_string();
-                    }
-                    if let Some(a) = v["author_name"].as_str() {
-                        author = a.to_string();
-                    }
-                }
-            }
-            let photos = if !thumb.is_empty() {
-                vec![LnkPhotoItem {
-                    index: 0,
-                    url: thumb.clone(),
-                    alt: title.clone(),
-                    preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb", token),
-                    full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=full", token),
-                }]
-            } else {
-                Vec::new()
-            };
-            let entry = ScannedEntry {
-                token: token.clone(),
-                url: raw_url.to_string(),
-                host: host.clone(),
-                source_kind,
-                title,
-                description: if author.is_empty() {
-                    "Video YouTube — hỗ trợ tải trực tiếp bằng yt-dlp".to_string()
+        // 1. Video platforms (YouTube, Facebook /share/v /reel /videos, TikTok, Instagram, X, Bilibili...)
+        if !deep_scan && is_video_platform_url(&host, raw_url) {
+            if let Ok(info) = self.probe_video_with_ytdlp(raw_url, cookies_file).await {
+                let thumb = info.thumbnail.clone();
+                let photos = if !thumb.is_empty() && !is_junk_image_url(&thumb) {
+                    vec![LnkPhotoItem {
+                        index: 0,
+                        url: thumb.clone(),
+                        alt: info.title.clone(),
+                        width: 0,
+                        height: 0,
+                        preview_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
+                            token
+                        ),
+                        full_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
+                            token
+                        ),
+                    }]
                 } else {
-                    format!("Kênh: {}", author)
-                },
-                kind: "video".to_string(),
-                thumb_url: thumb,
-                photos,
-                videos: vec![raw_url.to_string()],
-                direct_video_url: String::new(),
-                duration: None,
-                article: None,
-                raw_html: String::new(),
-                deep_scanned: false,
-                used_auth_profile: false,
-                domain_rule_active: false,
-            };
-            let res = serialize_scanned(&entry);
-            self.tokens.lock().unwrap().insert(token, entry);
-            return Ok(res);
+                    Vec::new()
+                };
+                let title = if info.title.is_empty() {
+                    raw_url.to_string()
+                } else {
+                    info.title
+                };
+                let entry = ScannedEntry {
+                    token: token.clone(),
+                    url: raw_url.to_string(),
+                    host: host.clone(),
+                    source_kind,
+                    title,
+                    description: info.description,
+                    kind: "video".to_string(),
+                    thumb_url: thumb,
+                    photos,
+                    videos: vec![raw_url.to_string()],
+                    direct_video_url: info.sd_url,
+                    direct_video_hd_url: info.hd_url,
+                    duration: info.duration,
+                    article: None,
+                    raw_html: String::new(),
+                    visual_blocks: Vec::new(),
+                    deep_scanned: false,
+                    used_auth_profile: false,
+                    domain_rule_active: false,
+                };
+                let res = serialize_scanned(&entry);
+                self.tokens.lock().unwrap().insert(token, entry);
+                return Ok(res);
+            } else if source_kind == "YouTube" {
+                // Fast oEmbed fallback if yt-dlp couldn't probe YouTube without cookies
+                let mut title = raw_url.to_string();
+                let mut thumb = String::new();
+                let mut author = String::new();
+                let oembed_url = format!(
+                    "https://www.youtube.com/oembed?url={}&format=json",
+                    urlencoding_simple(raw_url)
+                );
+                if let Ok(r) = self.http.get(&oembed_url).send().await {
+                    if let Ok(v) = r.json::<Value>().await {
+                        if let Some(t) = v["title"].as_str() {
+                            title = t.to_string();
+                        }
+                        if let Some(th) = v["thumbnail_url"].as_str() {
+                            thumb = th.to_string();
+                        }
+                        if let Some(a) = v["author_name"].as_str() {
+                            author = a.to_string();
+                        }
+                    }
+                }
+                let photos = if !thumb.is_empty() {
+                    vec![LnkPhotoItem {
+                        index: 0,
+                        url: thumb.clone(),
+                        alt: title.clone(),
+                        width: 0,
+                        height: 0,
+                        preview_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
+                            token
+                        ),
+                        full_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
+                            token
+                        ),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let entry = ScannedEntry {
+                    token: token.clone(),
+                    url: raw_url.to_string(),
+                    host: host.clone(),
+                    source_kind,
+                    title,
+                    description: if author.is_empty() {
+                        "Video YouTube — hỗ trợ tải trực tiếp bằng yt-dlp".to_string()
+                    } else {
+                        format!("Kênh: {}", author)
+                    },
+                    kind: "video".to_string(),
+                    thumb_url: thumb,
+                    photos,
+                    videos: vec![raw_url.to_string()],
+                    direct_video_url: String::new(),
+                    direct_video_hd_url: String::new(),
+                    duration: None,
+                    article: None,
+                    raw_html: String::new(),
+                    visual_blocks: Vec::new(),
+                    deep_scanned: false,
+                    used_auth_profile: false,
+                    domain_rule_active: false,
+                };
+                let res = serialize_scanned(&entry);
+                self.tokens.lock().unwrap().insert(token, entry);
+                return Ok(res);
+            }
+            // For Facebook / IG / TikTok when yt-dlp failed (e.g. login-gated), fall through to CDP deep scan!
         }
 
-        if deep_scan {
-            let has_saved_prof = use_auth_profile
-                && cdp::find_chromium_exe(Some(preferred_browser))
-                    .map(|(bid, _, _)| paths().data_dir.join(format!("lnkscan_profile_{}", bid)).is_dir())
-                    .unwrap_or(false);
-            let deep = cdp::deep_scan_url(
-                raw_url,
-                use_auth_profile,
-                Some(preferred_browser),
-                max_images,
-                false,
-            )
-            .await?;
-            let mut entry = extract_from_html(
-                &token,
-                &parsed,
-                &host,
-                &deep.html,
-                max_images,
-                domain_rule.as_ref(),
-            );
-            entry.deep_scanned = true;
-            entry.used_auth_profile = has_saved_prof;
-            if !deep.title.trim().is_empty() {
-                entry.title = deep.title;
+        let force_cdp = deep_scan || is_js_heavy_or_blocked_host(&host);
+        if force_cdp {
+            if let Ok(entry) = self
+                .scan_via_cdp(
+                    &token,
+                    raw_url,
+                    &parsed,
+                    &host,
+                    use_auth_profile,
+                    preferred_browser,
+                    max_images,
+                    domain_rule.as_ref(),
+                )
+                .await
+            {
+                let res = serialize_scanned(&entry);
+                self.tokens.lock().unwrap().insert(token, entry);
+                return Ok(res);
+            } else if deep_scan {
+                return Err("Không quét sâu được trang web (hãy kiểm tra trình duyệt hoặc đóng cửa sổ đăng nhập đang mở).".to_string());
             }
-            let mut seen: HashSet<String> = entry.photos.iter().map(|p| p.url.clone()).collect();
-            for u in deep.extra_image_urls {
-                if entry.photos.len() >= max_images {
-                    break;
-                }
-                if seen.insert(u.clone()) {
-                    let idx = entry.photos.len();
-                    entry.photos.push(LnkPhotoItem {
-                        index: idx,
-                        url: u,
-                        alt: String::new(),
-                        preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb", token, idx),
-                        full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx={}&size=full", token, idx),
-                    });
-                }
-            }
-            if entry.thumb_url.is_empty() {
-                if let Some(first) = entry.photos.first() {
-                    entry.thumb_url = first.url.clone();
-                }
-            }
-            let res = serialize_scanned(&entry);
-            self.tokens.lock().unwrap().insert(token, entry);
-            return Ok(res);
         }
 
+        // Standard fast HTTP scan
         let resp = self
             .http
             .get(raw_url)
+            .header(header::ACCEPT_LANGUAGE, "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7")
             .send()
             .await
             .map_err(|e| format!("Không truy cập được trang: {}", e))?;
@@ -413,13 +600,26 @@ impl LnkScanState {
 
         // Direct image URL
         if ctype.starts_with("image/") {
-            let fname = final_url.path().rsplit('/').next().unwrap_or("Image").to_string();
+            let fname = final_url
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("Image")
+                .to_string();
             let photo = LnkPhotoItem {
                 index: 0,
                 url: final_url.to_string(),
                 alt: fname.clone(),
-                preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb", token),
-                full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=full", token),
+                width: 0,
+                height: 0,
+                preview_url: format!(
+                    "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
+                    token
+                ),
+                full_url: format!(
+                    "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
+                    token
+                ),
             };
             let entry = ScannedEntry {
                 token: token.clone(),
@@ -433,9 +633,11 @@ impl LnkScanState {
                 photos: vec![photo],
                 videos: Vec::new(),
                 direct_video_url: String::new(),
+                direct_video_hd_url: String::new(),
                 duration: None,
                 article: None,
                 raw_html: String::new(),
+                visual_blocks: Vec::new(),
                 deep_scanned: false,
                 used_auth_profile: false,
                 domain_rule_active: false,
@@ -447,7 +649,12 @@ impl LnkScanState {
 
         // Direct video URL
         if ctype.starts_with("video/") {
-            let fname = final_url.path().rsplit('/').next().unwrap_or("Video").to_string();
+            let fname = final_url
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or("Video")
+                .to_string();
             let entry = ScannedEntry {
                 token: token.clone(),
                 url: final_url.to_string(),
@@ -460,9 +667,11 @@ impl LnkScanState {
                 photos: Vec::new(),
                 videos: vec![final_url.to_string()],
                 direct_video_url: final_url.to_string(),
+                direct_video_hd_url: String::new(),
                 duration: None,
                 article: None,
                 raw_html: String::new(),
+                visual_blocks: Vec::new(),
                 deep_scanned: false,
                 used_auth_profile: false,
                 domain_rule_active: false,
@@ -485,9 +694,121 @@ impl LnkScanState {
             max_images,
             domain_rule.as_ref(),
         );
+
+        // Auto CDP fallback if static HTML looks blocked / SPA shell ("Sorry, something went wrong", Cloudflare, <20 words & 0 photos)
+        let looks_blocked = is_blocked_or_empty_page(&entry, &html_text);
+        if looks_blocked && !is_local_host(&final_host) {
+            if let Ok(cdp_entry) = self
+                .scan_via_cdp(
+                    &token,
+                    raw_url,
+                    &final_url,
+                    &final_host,
+                    use_auth_profile,
+                    preferred_browser,
+                    max_images,
+                    domain_rule.as_ref(),
+                )
+                .await
+            {
+                let res = serialize_scanned(&cdp_entry);
+                self.tokens.lock().unwrap().insert(token, cdp_entry);
+                return Ok(res);
+            }
+        }
+
         let res = serialize_scanned(&entry);
         self.tokens.lock().unwrap().insert(token, entry);
         Ok(res)
+    }
+
+    async fn scan_via_cdp(
+        &self,
+        token: &str,
+        raw_url: &str,
+        parsed: &Url,
+        host: &str,
+        use_auth_profile: bool,
+        preferred_browser: &str,
+        max_images: usize,
+        domain_rule: Option<&Value>,
+    ) -> Result<ScannedEntry, String> {
+        let has_saved_prof = use_auth_profile
+            && cdp::find_chromium_exe(Some(preferred_browser))
+                .map(|(bid, _, _)| {
+                    paths()
+                        .data_dir
+                        .join(format!("lnkscan_profile_{}", bid))
+                        .is_dir()
+                })
+                .unwrap_or(false);
+        let deep = cdp::deep_scan_url(
+            raw_url,
+            use_auth_profile,
+            Some(preferred_browser),
+            max_images,
+            false,
+        )
+        .await?;
+        let mut entry =
+            extract_from_html(token, parsed, host, &deep.html, max_images, domain_rule);
+        entry.deep_scanned = true;
+        entry.used_auth_profile = has_saved_prof;
+        if !deep.title.trim().is_empty() && deep.title.trim().to_lowercase() != "error" {
+            entry.title = deep.title;
+        }
+        // Merge CDP-verified clean images (with true naturalWidth/naturalHeight & deduplication)
+        let mut seen_keys: HashSet<String> = entry
+            .photos
+            .iter()
+            .map(|p| canonical_image_key(&p.url))
+            .collect();
+        for ci in deep.extra_images {
+            if entry.photos.len() >= max_images {
+                break;
+            }
+            if is_junk_image_url(&ci.url) {
+                continue;
+            }
+            let key = canonical_image_key(&ci.url);
+            if let Some(existing) = entry
+                .photos
+                .iter_mut()
+                .find(|p| canonical_image_key(&p.url) == key)
+            {
+                if (ci.width as u64 * ci.height as u64) > (existing.width as u64 * existing.height as u64)
+                {
+                    existing.url = ci.url;
+                    existing.width = ci.width;
+                    existing.height = ci.height;
+                }
+            } else if seen_keys.insert(key) {
+                let idx = entry.photos.len();
+                entry.photos.push(LnkPhotoItem {
+                    index: idx,
+                    url: ci.url,
+                    alt: ci.alt,
+                    width: ci.width,
+                    height: ci.height,
+                    preview_url: format!(
+                        "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
+                        token, idx
+                    ),
+                    full_url: format!(
+                        "/api/lnkscan/media?token={}&kind=photo&idx={}&size=full",
+                        token, idx
+                    ),
+                });
+            }
+        }
+        if entry.thumb_url.is_empty() || is_junk_image_url(&entry.thumb_url) {
+            entry.thumb_url = entry
+                .photos
+                .first()
+                .map(|p| p.url.clone())
+                .unwrap_or_default();
+        }
+        Ok(entry)
     }
 
     pub async fn fetch_media(
@@ -498,60 +819,114 @@ impl LnkScanState {
         size: &str,
         quality: &str,
         fmt: &str,
-    ) -> Option<(Vec<u8>, String)> {
+        req_headers: &HeaderMap,
+    ) -> Response {
         if kind == "page" {
-            let png = self.page_shots.lock().unwrap().get(token).cloned()?;
-            return Some((png, "image/png".to_string()));
+            if let Some(png) = self.page_shots.lock().unwrap().get(token).cloned() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "image/png".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                    ],
+                    png,
+                )
+                    .into_response();
+            }
+            return StatusCode::NOT_FOUND.into_response();
         }
 
-        let (target_url, referer) = {
+        let target_info = {
             let map = self.tokens.lock().unwrap();
-            let entry = map.get(token)?;
-            let url = if kind == "thumb" {
-                if !entry.thumb_url.is_empty() {
-                    entry.thumb_url.clone()
+            map.get(token).and_then(|entry| {
+                let url = if kind == "thumb" {
+                    if !entry.thumb_url.is_empty() {
+                        entry.thumb_url.clone()
+                    } else {
+                        entry.photos.first()?.url.clone()
+                    }
+                } else if kind == "video_hd" {
+                    if !entry.direct_video_hd_url.is_empty() {
+                        entry.direct_video_hd_url.clone()
+                    } else if !entry.direct_video_url.is_empty() {
+                        entry.direct_video_url.clone()
+                    } else {
+                        return None;
+                    }
+                } else if kind == "video" {
+                    if !entry.direct_video_url.is_empty() {
+                        entry.direct_video_url.clone()
+                    } else if !entry.direct_video_hd_url.is_empty() {
+                        entry.direct_video_hd_url.clone()
+                    } else {
+                        return None;
+                    }
                 } else {
-                    entry.photos.first()?.url.clone()
-                }
-            } else if kind == "video" {
-                if !entry.direct_video_url.is_empty() {
-                    entry.direct_video_url.clone()
-                } else {
-                    return None;
-                }
-            } else {
-                entry.photos.get(idx)?.url.clone()
-            };
-            (url, entry.url.clone())
+                    entry.photos.get(idx)?.url.clone()
+                };
+                Some((url, entry.url.clone()))
+            })
         };
 
-        if kind == "video" {
-            let resp = self
-                .http
-                .get(&target_url)
-                .header(header::REFERER, &referer)
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
+        let Some((target_url, referer)) = target_info else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "detail": "Không tìm thấy media xem trước." })),
+            )
+                .into_response();
+        };
+
+        // Streaming HTTP Range proxy for direct video preview (SD/HD)
+        if kind == "video" || kind == "video_hd" {
+            let mut req = self.http.get(&target_url).header(header::REFERER, &referer);
+            if let Some(range) = req_headers.get(header::RANGE) {
+                req = req.header(header::RANGE, range);
             }
+            let Ok(resp) = req.send().await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let st_code = resp.status();
             let mime = resp
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("video/mp4")
-                .split(';')
-                .next()
-                .unwrap_or("video/mp4")
                 .to_string();
-            let bytes = resp.bytes().await.ok()?.to_vec();
-            return Some((bytes, mime));
+            let cl = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let cr = resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            let mut builder = Response::builder()
+                .status(st_code)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCEPT_RANGES, "bytes");
+            if let Some(v) = cl {
+                builder = builder.header(header::CONTENT_LENGTH, v);
+            }
+            if let Some(v) = cr {
+                builder = builder.header(header::CONTENT_RANGE, v);
+            }
+            return builder
+                .body(Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
 
         let cache_key = format!("{}|{}|{}|{}", target_url, size, quality, fmt);
-        if let Some(hit) = self.media_cache.lock().unwrap().get(&cache_key).cloned() {
-            return Some(hit);
+        if let Some((bytes, mime)) = self.media_cache.lock().unwrap().get(&cache_key).cloned() {
+            return (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
+                ],
+                bytes,
+            )
+                .into_response();
         }
 
         let raw_key = format!("RAW|{}", target_url);
@@ -559,15 +934,17 @@ impl LnkScanState {
         let (raw_bytes, raw_mime) = if let Some(hit) = cached_raw {
             hit
         } else {
-            let resp = self
+            let Ok(resp) = self
                 .http
                 .get(&target_url)
                 .header(header::REFERER, &referer)
                 .send()
                 .await
-                .ok()?;
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
             if !resp.status().is_success() {
-                return None;
+                return StatusCode::NOT_FOUND.into_response();
             }
             let mime = resp
                 .headers()
@@ -578,7 +955,10 @@ impl LnkScanState {
                 .next()
                 .unwrap_or("image/jpeg")
                 .to_string();
-            let bytes = resp.bytes().await.ok()?.to_vec();
+            let Ok(b) = resp.bytes().await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let bytes = b.to_vec();
             let mut mc = self.media_cache.lock().unwrap();
             if mc.len() > 80 {
                 mc.clear();
@@ -590,18 +970,27 @@ impl LnkScanState {
         let size_s = size.to_string();
         let quality_s = quality.to_string();
         let fmt_s = fmt.to_string();
-        let (out_bytes, out_mime) = tokio::task::spawn_blocking(move || {
+        let Ok((out_bytes, out_mime)) = tokio::task::spawn_blocking(move || {
             transform_image_bytes(raw_bytes, raw_mime, &size_s, &quality_s, &fmt_s)
         })
         .await
-        .ok()?;
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
 
         let mut mc = self.media_cache.lock().unwrap();
         if mc.len() > 80 {
             mc.clear();
         }
         mc.insert(cache_key, (out_bytes.clone(), out_mime.clone()));
-        Some((out_bytes, out_mime))
+        (
+            [
+                (header::CONTENT_TYPE, out_mime),
+                (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
+            ],
+            out_bytes,
+        )
+            .into_response()
     }
 
     pub fn enqueue_export(
@@ -663,7 +1052,15 @@ impl LnkScanState {
 
         tokio::spawn(async move {
             let _ = fs::create_dir_all(&out_dir);
-            set_task_status(&tasks_arc, &tid, "running", 10.0, "Đang chuẩn bị...", None, None);
+            set_task_status(
+                &tasks_arc,
+                &tid,
+                "running",
+                10.0,
+                "Đang chuẩn bị...",
+                None,
+                None,
+            );
 
             let safe_title: String = title
                 .chars()
@@ -708,7 +1105,9 @@ impl LnkScanState {
                                             let fu = r.url().clone();
                                             let h = fu.host_str().unwrap_or("").to_lowercase();
                                             if let Ok(ht) = r.text().await {
-                                                let ch_entry = extract_from_html("ch", &fu, &h, &ht, 100, None);
+                                                let ch_entry = extract_from_html(
+                                                    "ch", &fu, &h, &ht, 100, None,
+                                                );
                                                 if let Some(ca) = ch_entry.article {
                                                     full_md.push_str("\n\n---\n\n");
                                                     full_md.push_str(&ca.markdown);
@@ -718,7 +1117,10 @@ impl LnkScanState {
                                                         &tid,
                                                         "running",
                                                         10.0 + 70.0 * (ch_i as f64 / max_ch as f64),
-                                                        &format!("Đang gộp chương {}/{}", ch_i, max_ch),
+                                                        &format!(
+                                                            "Đang gộp chương {}/{}",
+                                                            ch_i, max_ch
+                                                        ),
                                                         None,
                                                         None,
                                                     );
@@ -731,10 +1133,7 @@ impl LnkScanState {
                                 }
                             }
                             let md_path = out_dir.join(format!("{}.md", base_name));
-                            if let Err(e) = fs::write(&md_path, &full_md) {
-                                saved.clear();
-                                let _ = e;
-                            } else {
+                            if fs::write(&md_path, &full_md).is_ok() {
                                 saved.push(md_path.to_string_lossy().to_string());
                             }
                         }
@@ -749,7 +1148,15 @@ impl LnkScanState {
                                 None,
                                 None,
                             );
-                            if let Ok(deep) = cdp::deep_scan_url(&eff_url, use_auth, Some(&auth_browser), 20, true).await {
+                            if let Ok(deep) = cdp::deep_scan_url(
+                                &eff_url,
+                                use_auth,
+                                Some(&auth_browser),
+                                20,
+                                true,
+                            )
+                            .await
+                            {
                                 if let Some(png) = deep.screenshot_png {
                                     if want_long {
                                         let p = out_dir.join(format!("{}_full.png", base_name));
@@ -760,7 +1167,8 @@ impl LnkScanState {
                                     if want_slices {
                                         if let Ok(im) = image::load_from_memory(&png) {
                                             let (w, h) = im.dimensions();
-                                            let slice_dir = out_dir.join(format!("{}_slices", base_name));
+                                            let slice_dir =
+                                                out_dir.join(format!("{}_slices", base_name));
                                             let _ = fs::create_dir_all(&slice_dir);
                                             let mut y = 0u32;
                                             let mut idx = 1usize;
@@ -795,7 +1203,10 @@ impl LnkScanState {
                     let referer = entry.as_ref().map(|e| e.url.clone()).unwrap_or_default();
                     let chosen: Vec<LnkPhotoItem> = if let Some(ref idxs) = photo_indices {
                         let set: HashSet<usize> = idxs.iter().copied().collect();
-                        photos.into_iter().filter(|p| set.contains(&p.index)).collect()
+                        photos
+                            .into_iter()
+                            .filter(|p| set.contains(&p.index))
+                            .collect()
                     } else {
                         photos
                     };
@@ -822,10 +1233,17 @@ impl LnkScanState {
                                     if let Ok(raw) = resp.bytes().await {
                                         let q_c = img_q.clone();
                                         let f_c = img_f.clone();
-                                        if let Ok((bytes, out_mime)) = tokio::task::spawn_blocking(move || {
-                                            transform_image_bytes(raw.to_vec(), mime, "full", &q_c, &f_c)
-                                        })
-                                        .await
+                                        if let Ok((bytes, out_mime)) =
+                                            tokio::task::spawn_blocking(move || {
+                                                transform_image_bytes(
+                                                    raw.to_vec(),
+                                                    mime,
+                                                    "full",
+                                                    &q_c,
+                                                    &f_c,
+                                                )
+                                            })
+                                            .await
                                         {
                                             let ext = match out_mime.as_str() {
                                                 "image/png" => "png",
@@ -833,7 +1251,8 @@ impl LnkScanState {
                                                 "image/gif" => "gif",
                                                 _ => "jpg",
                                             };
-                                            let fpath = img_dir.join(format!("{:03}.{}", i + 1, ext));
+                                            let fpath =
+                                                img_dir.join(format!("{:03}.{}", i + 1, ext));
                                             if fs::write(&fpath, &bytes).is_ok() {
                                                 saved.push(fpath.to_string_lossy().to_string());
                                             }
@@ -863,13 +1282,29 @@ impl LnkScanState {
                     let ytdlp_path = match find_ytdlp() {
                         Some(p) => Ok(p),
                         None => {
-                            set_task_status(&tasks_arc, &tid, "running", 15.0, "Đang tải yt-dlp.exe...", None, None);
+                            set_task_status(
+                                &tasks_arc,
+                                &tid,
+                                "running",
+                                15.0,
+                                "Đang tải yt-dlp.exe...",
+                                None,
+                                None,
+                            );
                             ensure_ytdlp_downloaded(&http).await
                         }
                     };
                     match ytdlp_path {
                         Ok(ytdlp) => {
-                            set_task_status(&tasks_arc, &tid, "running", 35.0, "Đang tải video bằng yt-dlp...", None, None);
+                            set_task_status(
+                                &tasks_arc,
+                                &tid,
+                                "running",
+                                35.0,
+                                "Đang tải video bằng yt-dlp...",
+                                None,
+                                None,
+                            );
                             let mut cmd = Command::new(ytdlp);
                             cmd.args([
                                 "--no-playlist",
@@ -878,10 +1313,16 @@ impl LnkScanState {
                             ]);
                             match vid_q.as_str() {
                                 "1080p" => {
-                                    cmd.args(["-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"]);
+                                    cmd.args([
+                                        "-f",
+                                        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                                    ]);
                                 }
                                 "720p" => {
-                                    cmd.args(["-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best"]);
+                                    cmd.args([
+                                        "-f",
+                                        "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                                    ]);
                                 }
                                 "audio" => {
                                     cmd.args(["-x", "--audio-format", "mp3"]);
@@ -890,7 +1331,9 @@ impl LnkScanState {
                                     cmd.args(["-f", "bestvideo+bestaudio/best"]);
                                 }
                             }
-                            if !cookies_file.trim().is_empty() && PathBuf::from(&cookies_file).is_file() {
+                            if !cookies_file.trim().is_empty()
+                                && PathBuf::from(&cookies_file).is_file()
+                            {
                                 cmd.args(["--cookies", cookies_file.trim()]);
                             }
                             cmd.arg(&eff_url).creation_flags(CREATE_NO_WINDOW);
@@ -906,7 +1349,8 @@ impl LnkScanState {
                                     "Tải video hoàn tất".to_string(),
                                 )),
                                 Ok(o) => {
-                                    let err_txt = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                    let err_txt =
+                                        String::from_utf8_lossy(&o.stderr).trim().to_string();
                                     Err(if err_txt.is_empty() {
                                         "yt-dlp tải video thất bại.".to_string()
                                     } else {
@@ -923,15 +1367,32 @@ impl LnkScanState {
             };
 
             match result {
-                Ok((paths_out, detail)) => {
-                    set_task_status(&tasks_arc, &tid, "completed", 100.0, &detail, Some(paths_out), None)
+                Ok((paths_out, detail)) => set_task_status(
+                    &tasks_arc,
+                    &tid,
+                    "completed",
+                    100.0,
+                    &detail,
+                    Some(paths_out),
+                    None,
+                ),
+                Err(err) => {
+                    set_task_status(&tasks_arc, &tid, "failed", 0.0, &err, None, Some(err.clone()))
                 }
-                Err(err) => set_task_status(&tasks_arc, &tid, "failed", 0.0, &err, None, Some(err.clone())),
             }
         });
 
         Ok(json!({ "ok": true, "task": task }))
     }
+}
+
+struct YtdlpProbeInfo {
+    title: String,
+    description: String,
+    duration: Option<f64>,
+    thumbnail: String,
+    sd_url: String,
+    hd_url: String,
 }
 
 fn set_task_status(
@@ -959,6 +1420,95 @@ fn set_task_status(
     }
 }
 
+pub fn is_video_platform_url(host: &str, url: &str) -> bool {
+    let h = host.to_lowercase();
+    let u = url.to_lowercase();
+    if h.contains("youtube.com")
+        || h.contains("youtu.be")
+        || h.contains("tiktok.com")
+        || h.contains("fb.watch")
+        || h.contains("vimeo.com")
+        || h.contains("bilibili.com")
+        || h.contains("dailymotion.com")
+        || h.contains("douyin.com")
+    {
+        return true;
+    }
+    if (h.contains("facebook.com") || h.contains("fb.com"))
+        && (u.contains("/share/v/")
+            || u.contains("/share/r/")
+            || u.contains("/videos/")
+            || u.contains("/reel")
+            || u.contains("/watch"))
+    {
+        return true;
+    }
+    if h.contains("instagram.com") && (u.contains("/reel/") || u.contains("/tv/")) {
+        return true;
+    }
+    if (h.contains("x.com") || h.contains("twitter.com")) && u.contains("/status/") {
+        return true;
+    }
+    false
+}
+
+fn is_js_heavy_or_blocked_host(host: &str) -> bool {
+    let h = host.to_lowercase();
+    h.contains("pikpak") || h.contains("facebook.com") || h.contains("instagram.com")
+}
+
+fn is_local_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_blocked_or_empty_page(entry: &ScannedEntry, raw_html: &str) -> bool {
+    let tl = entry.title.to_lowercase();
+    let dl = entry.description.to_lowercase();
+    let hl = raw_html.to_lowercase();
+    if tl == "error"
+        || dl.contains("sorry, something went wrong")
+        || tl.contains("just a moment")
+        || tl.contains("attention required")
+        || hl.contains("enable javascript and cookies to continue")
+    {
+        return true;
+    }
+    entry.article.is_none() && entry.photos.is_empty() && entry.videos.is_empty()
+}
+
+pub fn is_junk_image_url(url: &str) -> bool {
+    let lc = url.to_lowercase();
+    if !lc.starts_with("http://") && !lc.starts_with("https://") {
+        return true;
+    }
+    let path_only = lc.split('?').next().unwrap_or(&lc);
+    if path_only.ends_with(".svg") || path_only.ends_with(".ico") {
+        return true;
+    }
+    [
+        "rsrc.php",
+        "fb_icon",
+        "facebook.com/images/",
+        "static.xx.fbcdn.net/rsrc",
+        "favicon",
+        "emoji",
+        "sprite",
+        "spacer",
+        "blank.gif",
+        "pixel.gif",
+        "1x1.",
+        "/icons/",
+        "gravatar.com/avatar",
+    ]
+    .iter()
+    .any(|tok| lc.contains(tok))
+}
+
+pub fn canonical_image_key(url: &str) -> String {
+    let base = url.split('?').next().unwrap_or(url).to_lowercase();
+    base.trim_end_matches('/').to_string()
+}
+
 fn detect_source_kind(host: &str, url: &str) -> String {
     let h = host.to_lowercase();
     let u = url.to_lowercase();
@@ -970,6 +1520,10 @@ fn detect_source_kind(host: &str, url: &str) -> String {
         "PikPak".to_string()
     } else if h.contains("tiktok.com") {
         "TikTok".to_string()
+    } else if h.contains("instagram.com") {
+        "Instagram".to_string()
+    } else if h.contains("x.com") || h.contains("twitter.com") {
+        "X / Twitter".to_string()
     } else if h.contains("truyen") || u.contains("chuong-") || u.contains("chapter") {
         "WebNovel".to_string()
     } else {
@@ -989,10 +1543,162 @@ fn urlencoding_simple(s: &str) -> String {
     out
 }
 
+fn is_boilerplate_element(el: ElementRef<'_>) -> bool {
+    let name = el.value().name();
+    if matches!(
+        name,
+        "script" | "style" | "noscript" | "svg" | "nav" | "header" | "footer" | "aside" | "form" | "button" | "iframe"
+    ) {
+        return true;
+    }
+    let cls = el.value().attr("class").unwrap_or("").to_lowercase();
+    let id = el.value().attr("id").unwrap_or("").to_lowercase();
+    let combined = format!("{} {}", cls, id);
+    [
+        "comment",
+        "breadcrumb",
+        "navbar",
+        "nav-bar",
+        "sidebar",
+        "side-bar",
+        "footer",
+        "header-top",
+        "share-",
+        "social-",
+        "related-",
+        "advert",
+        "ads-",
+        "banner",
+        "pagination",
+        "chapter-nav",
+        "chuong-truoc",
+        "chuong-sau",
+        "popup",
+        "modal",
+    ]
+    .iter()
+    .any(|bad| combined.contains(bad))
+}
+
+fn has_boilerplate_ancestor(el: ElementRef<'_>) -> bool {
+    let mut cur = Some(el);
+    while let Some(node) = cur {
+        if is_boilerplate_element(node) {
+            return true;
+        }
+        cur = node.parent().and_then(ElementRef::wrap);
+    }
+    false
+}
+
+/// Extract clean paragraphs from a `<br>`-separated container (very common on Vietnamese webnovels).
+fn extract_br_paragraphs(root: ElementRef<'_>) -> Vec<String> {
+    let mut paras = Vec::new();
+    let mut cur = String::new();
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        let clean = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.len() >= 12 {
+            out.push(clean);
+        }
+        buf.clear();
+    };
+    fn walk(node: ElementRef<'_>, cur: &mut String, paras: &mut Vec<String>) {
+        if is_boilerplate_element(node) {
+            return;
+        }
+        for child in node.children() {
+            match child.value() {
+                Node::Text(t) => {
+                    cur.push_str(&t.text);
+                }
+                Node::Element(el) => {
+                    let tag = el.name();
+                    if tag == "br" {
+                        let clean = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if clean.len() >= 12 {
+                            paras.push(clean);
+                        }
+                        cur.clear();
+                    } else if let Some(child_el) = ElementRef::wrap(child) {
+                        if matches!(tag, "p" | "div" | "h1" | "h2" | "h3" | "h4" | "blockquote" | "li") {
+                            let clean = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if clean.len() >= 12 {
+                                paras.push(clean);
+                            }
+                            cur.clear();
+                            walk(child_el, cur, paras);
+                            let clean2 = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if clean2.len() >= 12 {
+                                paras.push(clean2);
+                            }
+                            cur.clear();
+                        } else {
+                            walk(child_el, cur, paras);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(root, &mut cur, &mut paras);
+    flush(&mut cur, &mut paras);
+    paras
+}
+
+/// Pick the best main content container via Readability text-density scoring.
+fn pick_best_article_root<'a>(doc: &'a Html) -> Option<ElementRef<'a>> {
+    // 1. Explicit novel/article containers first
+    let priority_sel = Selector::parse(
+        ".chapter-c, #chapter-c, .chapter-content, #chapter-content, .reading-content, article, main, .entry-content, .post-content, .article-content, .detail-content",
+    )
+    .unwrap();
+    let mut best: Option<(usize, ElementRef<'a>)> = None;
+    for el in doc.select(&priority_sel) {
+        if is_boilerplate_element(el) {
+            continue;
+        }
+        let words = el
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .count();
+        if words >= 25 && best.map(|(bw, _)| words > bw).unwrap_or(true) {
+            best = Some((words, el));
+        }
+    }
+    if let Some((_, el)) = best {
+        return Some(el);
+    }
+
+    // 2. Fallback: score non-boilerplate `div`/`section` elements with highest paragraph/text density
+    let div_sel = Selector::parse("div, section").unwrap();
+    for el in doc.select(&div_sel) {
+        if has_boilerplate_ancestor(el) {
+            continue;
+        }
+        let direct_p_words: usize = el
+            .children()
+            .filter_map(|c| match c.value() {
+                Node::Text(t) => Some(t.text.split_whitespace().count()),
+                Node::Element(e) if matches!(e.name(), "p" | "span") => ElementRef::wrap(c)
+                    .map(|r| r.text().collect::<String>().split_whitespace().count()),
+                _ => None,
+            })
+            .sum();
+        if direct_p_words >= 35 && best.map(|(bw, _)| direct_p_words > bw).unwrap_or(true) {
+            best = Some((direct_p_words, el));
+        }
+    }
+    best.map(|(_, el)| el)
+        .or_else(|| doc.select(&Selector::parse("body").unwrap()).next())
+}
+
 fn extract_markdown_from_doc(
     doc: &Html,
     title: &str,
     start_selector: Option<&str>,
+    end_selector: Option<&str>,
     selectors: Option<&[String]>,
 ) -> (String, usize, usize, String) {
     let mut md_lines = vec![format!("# {}", title), String::new()];
@@ -1016,29 +1722,33 @@ fn extract_markdown_from_doc(
                 }
             }
         }
-    } else {
-        let container_sel = Selector::parse("article, main, .chapter-c, #chapter-c, .entry-content, .post-content, body").unwrap();
+    } else if let Some(root) = pick_best_article_root(doc) {
         let p_sel = Selector::parse("h1, h2, h3, h4, p, pre, blockquote, li").unwrap();
         let mut started = start_selector.map(|s| s.trim().is_empty()).unwrap_or(true);
         let start_node_id = start_selector
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| Selector::parse(s).ok())
             .and_then(|sel| doc.select(&sel).next().map(|el| el.id()));
+        let end_node_id = end_selector
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| Selector::parse(s).ok())
+            .and_then(|sel| doc.select(&sel).next().map(|el| el.id()));
 
-        if let Some(root) = doc.select(&container_sel).next() {
-            for el in root.select(&p_sel) {
-                if !started {
-                    if Some(el.id()) == start_node_id {
-                        started = true;
-                    } else {
-                        continue;
-                    }
-                }
-                let txt = el.text().collect::<String>();
-                let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-                if clean.len() < 4 {
+        let mut seen_text = HashSet::new();
+        for el in root.select(&p_sel) {
+            if has_boilerplate_ancestor(el) {
+                continue;
+            }
+            if !started {
+                if Some(el.id()) == start_node_id {
+                    started = true;
+                } else {
                     continue;
                 }
+            }
+            let txt = el.text().collect::<String>();
+            let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean.len() >= 4 && seen_text.insert(clean.clone()) {
                 word_count += clean.split_whitespace().count();
                 if excerpt_parts.len() < 3 {
                     excerpt_parts.push(clean.clone());
@@ -1053,6 +1763,31 @@ fn extract_markdown_from_doc(
                     _ => md_lines.push(format!("{}\n", clean)),
                 }
             }
+            if end_node_id.is_some() && Some(el.id()) == end_node_id {
+                break;
+            }
+        }
+
+        // If structured `<p>` extraction found very little (e.g. `<div class="chapter-c">...<br>...</div>`),
+        // fall back to `<br>` paragraph splitting inside the scored main root!
+        if word_count < 25 && start_selector.is_none() {
+            let br_paras = extract_br_paragraphs(root);
+            let br_words: usize = br_paras
+                .iter()
+                .map(|p| p.split_whitespace().count())
+                .sum();
+            if br_words > word_count {
+                md_lines.truncate(2);
+                word_count = 0;
+                excerpt_parts.clear();
+                for para in br_paras {
+                    word_count += para.split_whitespace().count();
+                    if excerpt_parts.len() < 3 {
+                        excerpt_parts.push(para.clone());
+                    }
+                    md_lines.push(format!("{}\n", para));
+                }
+            }
         }
     }
 
@@ -1062,7 +1797,61 @@ fn extract_markdown_from_doc(
     (md, word_count, char_count, excerpt)
 }
 
-fn extract_from_html(
+fn build_markdown_from_blocks(title: &str, blocks: &[&VisualBlock]) -> (String, usize, usize, String) {
+    let mut md_lines = vec![format!("# {}", title), String::new()];
+    let mut word_count = 0usize;
+    let mut excerpt_parts: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for b in blocks {
+        let raw = if !b.full_text.trim().is_empty() {
+            b.full_text.trim()
+        } else {
+            b.text.trim()
+        };
+        if raw.len() < 3 || !seen.insert(raw.to_string()) {
+            continue;
+        }
+        word_count += raw.split_whitespace().count();
+        if excerpt_parts.len() < 3 {
+            excerpt_parts.push(raw.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        match b.tag.as_str() {
+            "h1" => md_lines.push(format!("# {}\n", raw)),
+            "h2" => md_lines.push(format!("## {}\n", raw)),
+            "h3" | "h4" => md_lines.push(format!("### {}\n", raw)),
+            "blockquote" => md_lines.push(format!("> {}\n", raw)),
+            "pre" => md_lines.push(format!("```\n{}\n```\n", raw)),
+            "li" => md_lines.push(format!("- {}", raw)),
+            _ => md_lines.push(format!("{}\n", raw)),
+        }
+    }
+    let md = md_lines.join("\n");
+    let char_count = md.chars().count();
+    let excerpt: String = excerpt_parts.join(" ").chars().take(240).collect();
+    (md, word_count, char_count, excerpt)
+}
+
+pub(crate) fn point_in_polygon(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let intersect = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-9) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+pub(crate) fn extract_from_html(
     token: &str,
     base_url: &Url,
     host: &str,
@@ -1087,7 +1876,9 @@ fn extract_from_html(
         });
 
     let og_desc = doc
-        .select(&Selector::parse("meta[property='og:description'], meta[name='description']").unwrap())
+        .select(
+            &Selector::parse("meta[property='og:description'], meta[name='description']").unwrap(),
+        )
         .next()
         .and_then(|el| el.value().attr("content"))
         .unwrap_or("")
@@ -1108,18 +1899,42 @@ fn extract_from_html(
         .and_then(|el| el.value().attr("content"))
         .and_then(|u| base_url.join(u).ok())
         .map(|u| u.to_string())
+        .filter(|u| !is_junk_image_url(u))
         .unwrap_or_default();
 
-    // Extract images
+    // Extract clean images (skip boilerplate ancestors, favicons/logos/sprites, small <160px icons, dedup CDN variants)
     let mut photos = Vec::new();
-    let mut seen_img = HashSet::new();
+    let mut seen_img_keys = HashSet::new();
     if let Ok(img_sel) = Selector::parse("img") {
         for el in doc.select(&img_sel) {
+            if has_boilerplate_ancestor(el) {
+                continue;
+            }
+            let w_attr = el
+                .value()
+                .attr("width")
+                .and_then(|s| s.trim_end_matches("px").parse::<u32>().ok())
+                .unwrap_or(0);
+            let h_attr = el
+                .value()
+                .attr("height")
+                .and_then(|s| s.trim_end_matches("px").parse::<u32>().ok())
+                .unwrap_or(0);
+            if w_attr > 0 && w_attr < 160 && h_attr > 0 && h_attr < 160 {
+                continue;
+            }
+            let srcset_best = el.value().attr("srcset").and_then(|ss| {
+                ss.split(',')
+                    .filter_map(|p| p.trim().split_whitespace().next())
+                    .last()
+            });
             let raw_src = el
                 .value()
                 .attr("data-original")
                 .or_else(|| el.value().attr("data-full-src"))
+                .or_else(|| el.value().attr("data-lazy-src"))
                 .or_else(|| el.value().attr("data-src"))
+                .or(srcset_best)
                 .or_else(|| el.value().attr("src"))
                 .unwrap_or("")
                 .trim();
@@ -1128,14 +1943,26 @@ fn extract_from_html(
             }
             if let Ok(abs) = base_url.join(raw_src) {
                 let u = abs.to_string();
-                if seen_img.insert(u.clone()) {
+                if is_junk_image_url(&u) {
+                    continue;
+                }
+                let key = canonical_image_key(&u);
+                if seen_img_keys.insert(key) {
                     let idx = photos.len();
                     photos.push(LnkPhotoItem {
                         index: idx,
                         url: u,
                         alt: el.value().attr("alt").unwrap_or("").trim().to_string(),
-                        preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb", token, idx),
-                        full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx={}&size=full", token, idx),
+                        width: w_attr,
+                        height: h_attr,
+                        preview_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
+                            token, idx
+                        ),
+                        full_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx={}&size=full",
+                            token, idx
+                        ),
                     });
                     if photos.len() >= max_images {
                         break;
@@ -1149,8 +1976,16 @@ fn extract_from_html(
             index: 0,
             url: og_image.clone(),
             alt: title.clone(),
-            preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb", token),
-            full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=full", token),
+            width: 0,
+            height: 0,
+            preview_url: format!(
+                "/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb",
+                token
+            ),
+            full_url: format!(
+                "/api/lnkscan/media?token={}&kind=photo&idx=0&size=full",
+                token
+            ),
         });
     }
 
@@ -1158,17 +1993,16 @@ fn extract_from_html(
     let mut videos = Vec::new();
     let mut direct_video_url = String::new();
     let source_kind = detect_source_kind(host, base_url.as_str());
-    if matches!(source_kind.as_str(), "YouTube" | "TikTok")
-        || (source_kind == "Facebook" && (base_url.as_str().contains("/videos/") || base_url.as_str().contains("/reel") || base_url.as_str().contains("watch")))
-    {
+    if is_video_platform_url(host, base_url.as_str()) {
         videos.push(base_url.to_string());
     }
-    if let Ok(vid_sel) = Selector::parse("video[src], video source[src]") {
+    if let Ok(vid_sel) = Selector::parse("video[src], video source[src], meta[property='og:video'], meta[property='og:video:secure_url']") {
         for el in doc.select(&vid_sel) {
-            if let Some(src) = el.value().attr("src") {
+            let src_opt = el.value().attr("src").or_else(|| el.value().attr("content"));
+            if let Some(src) = src_opt {
                 if let Ok(abs) = base_url.join(src) {
                     let s = abs.to_string();
-                    if direct_video_url.is_empty() {
+                    if direct_video_url.is_empty() && !s.contains(".m3u8") {
                         direct_video_url = s.clone();
                     }
                     if !videos.contains(&s) {
@@ -1184,6 +2018,10 @@ fn extract_from_html(
         .and_then(|r| r.get("start_selector"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    let end_sel = domain_rule
+        .and_then(|r| r.get("end_selector"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
     let rule_sels: Vec<String> = domain_rule
         .and_then(|r| r.get("selectors"))
         .and_then(|v| v.as_array())
@@ -1193,17 +2031,22 @@ fn extract_from_html(
                 .collect()
         })
         .unwrap_or_default();
-    let rule_applied = start_sel.is_some() || !rule_sels.is_empty();
+    let rule_applied = start_sel.is_some() || end_sel.is_some() || !rule_sels.is_empty();
 
     let (markdown, word_count, char_count, excerpt) = extract_markdown_from_doc(
         &doc,
         &title,
         start_sel,
-        if rule_sels.is_empty() { None } else { Some(&rule_sels) },
+        end_sel,
+        if rule_sels.is_empty() {
+            None
+        } else {
+            Some(&rule_sels)
+        },
     );
 
     let next_chapter_url = doc
-        .select(&Selector::parse("a[rel='next']").unwrap())
+        .select(&Selector::parse("a[rel='next'], a#next_chap, a.next-chap").unwrap())
         .next()
         .and_then(|el| el.value().attr("href"))
         .and_then(|h| base_url.join(h).ok())
@@ -1211,7 +2054,7 @@ fn extract_from_html(
         .unwrap_or_default();
 
     let is_webnovel = source_kind == "WebNovel" || !next_chapter_url.is_empty();
-    let is_article = word_count >= 25;
+    let is_article = word_count >= 20;
     let article = if is_article {
         Some(LnkArticleData {
             title: title.clone(),
@@ -1236,11 +2079,7 @@ fn extract_from_html(
     } else {
         photos.first().map(|p| p.url.clone()).unwrap_or_default()
     };
-    let description = if !og_desc.is_empty() {
-        og_desc
-    } else {
-        excerpt
-    };
+    let description = if !og_desc.is_empty() { og_desc } else { excerpt };
 
     ScannedEntry {
         token: token.to_string(),
@@ -1261,9 +2100,11 @@ fn extract_from_html(
         photos,
         videos,
         direct_video_url,
+        direct_video_hd_url: String::new(),
         duration: None,
         article,
         raw_html: html_text.to_string(),
+        visual_blocks: Vec::new(),
         deep_scanned: false,
         used_auth_profile: false,
         domain_rule_active: rule_applied,
@@ -1287,13 +2128,19 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
     }
 
     let photo_proxy_urls: Vec<String> = e.photos.iter().map(|p| p.full_url.clone()).collect();
-    let photo_thumb_proxy_urls: Vec<String> = e.photos.iter().map(|p| p.preview_url.clone()).collect();
+    let photo_thumb_proxy_urls: Vec<String> =
+        e.photos.iter().map(|p| p.preview_url.clone()).collect();
     let photo_names: Vec<String> = e
         .photos
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            if !p.alt.trim().is_empty() {
+            let dim_suffix = if p.width > 0 && p.height > 0 {
+                format!(" ({}×{})", p.width, p.height)
+            } else {
+                String::new()
+            };
+            let base = if !p.alt.trim().is_empty() {
                 p.alt.clone()
             } else {
                 p.url
@@ -1305,7 +2152,8 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("image_{:03}.jpg", i + 1))
-            }
+            };
+            format!("{}{}", base, dim_suffix)
         })
         .collect();
 
@@ -1316,6 +2164,11 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
     };
     let video_proxy_url = if !e.direct_video_url.is_empty() {
         format!("/api/lnkscan/media?token={}&kind=video", e.token)
+    } else {
+        String::new()
+    };
+    let video_hd_proxy_url = if !e.direct_video_hd_url.is_empty() {
+        format!("/api/lnkscan/media?token={}&kind=video_hd", e.token)
     } else {
         String::new()
     };
@@ -1337,6 +2190,7 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
         "thumb_proxy_url": thumb_proxy_url,
         "thumb_url": thumb_proxy_url,
         "video_proxy_url": video_proxy_url,
+        "video_hd_proxy_url": video_hd_proxy_url,
         "photo_count": e.photos.len(),
         "photo_proxy_urls": photo_proxy_urls,
         "photo_thumb_proxy_urls": photo_thumb_proxy_urls,
@@ -1434,8 +2288,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/lnkscan/export", post(lnk_export))
         .route("/api/lnkscan/tasks", get(lnk_tasks))
         .route("/api/lnkscan/tasks/clear", post(lnk_clear_tasks))
-        .route("/api/lnkscan/settings", get(lnk_get_settings).put(lnk_put_settings))
-        .route("/api/lnkscan/auth-profile", get(lnk_auth_status).delete(lnk_auth_delete))
+        .route(
+            "/api/lnkscan/settings",
+            get(lnk_get_settings).put(lnk_put_settings),
+        )
+        .route(
+            "/api/lnkscan/auth-profile",
+            get(lnk_auth_status).delete(lnk_auth_delete),
+        )
         .route("/api/lnkscan/auth-profile/open", post(lnk_auth_open))
         .route("/api/lnkscan/open-folder", post(lnk_open_folder))
 }
@@ -1515,12 +2375,31 @@ struct HostQuery {
     host: String,
 }
 #[derive(Deserialize)]
+struct CropBoxPayload {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+#[derive(Deserialize)]
 struct ApplyRegionPayload {
     token: String,
+    #[serde(default)]
+    selected_block_ids: Vec<usize>,
     #[serde(default)]
     selectors: Vec<String>,
     #[serde(default)]
     start_selector: String,
+    #[serde(default)]
+    end_selector: String,
+    #[serde(default)]
+    crop_box: Option<CropBoxPayload>,
+    #[serde(default)]
+    polygon: Vec<[f64; 2]>,
+    #[serde(default)]
+    page_width: Option<f64>,
+    #[serde(default)]
+    page_height: Option<f64>,
     #[serde(default)]
     save_for_domain: bool,
 }
@@ -1570,7 +2449,12 @@ struct OpenFolderPayload {
 async fn lnk_scan(State(st): State<AppState>, Json(p): Json<ScanPayload>) -> Response {
     match st
         .lnkscan
-        .scan_text(&p.text, p.deep_scan, p.use_auth_profile, p.max_images.clamp(20, 1500))
+        .scan_text(
+            &p.text,
+            p.deep_scan,
+            p.use_auth_profile,
+            p.max_images.clamp(20, 1500),
+        )
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1578,26 +2462,22 @@ async fn lnk_scan(State(st): State<AppState>, Json(p): Json<ScanPayload>) -> Res
     }
 }
 
-async fn lnk_media(State(st): State<AppState>, Query(q): Query<MediaQuery>) -> Response {
-    match st
-        .lnkscan
-        .fetch_media(&q.token, &q.kind, q.idx, &q.size, &q.quality, &q.fmt)
+async fn lnk_media(
+    State(st): State<AppState>,
+    Query(q): Query<MediaQuery>,
+    req_headers: HeaderMap,
+) -> Response {
+    st.lnkscan
+        .fetch_media(
+            &q.token,
+            &q.kind,
+            q.idx,
+            &q.size,
+            &q.quality,
+            &q.fmt,
+            &req_headers,
+        )
         .await
-    {
-        Some((bytes, mime)) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
-            ],
-            bytes,
-        )
-            .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "detail": "Không tìm thấy ảnh xem trước." })),
-        )
-            .into_response(),
-    }
 }
 
 async fn lnk_article(State(st): State<AppState>, Query(q): Query<TokenQuery>) -> Response {
@@ -1648,7 +2528,9 @@ async fn lnk_summarize(State(st): State<AppState>, Json(p): Json<TokenQuery>) ->
         )
         .await
     {
-        Ok(summary) => Json(json!({ "ok": true, "summary": summary, "title": art.title })).into_response(),
+        Ok(summary) => {
+            Json(json!({ "ok": true, "summary": summary, "title": art.title })).into_response()
+        }
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "detail": e }))).into_response(),
     }
 }
@@ -1663,24 +2545,54 @@ async fn lnk_visual_pick(State(st): State<AppState>, Json(p): Json<TokenQuery>) 
             .into_response();
     };
     let cfg = st.lnkscan.load_config();
-    match cdp::deep_scan_url(&e.url, cfg.use_auth_profile, Some(&cfg.auth_browser), 50, true).await {
+    match cdp::deep_scan_url(
+        &e.url,
+        cfg.use_auth_profile,
+        Some(&cfg.auth_browser),
+        50,
+        true,
+    )
+    .await
+    {
         Ok(deep) => {
             if let Some(png) = deep.screenshot_png {
                 let (w, h) = image::load_from_memory(&png)
                     .map(|im| im.dimensions())
-                    .unwrap_or((deep.page_width.max(1080), deep.page_height.max(1200)));
-                st.lnkscan.page_shots.lock().unwrap().insert(p.token.clone(), png);
-                // Refresh stored HTML with full rendered DOM so apply-region matches selectors
-                if !deep.html.is_empty() {
-                    if let Some(ent) = st.lnkscan.tokens.lock().unwrap().get_mut(&p.token) {
+                    .unwrap_or((deep.page_width.max(1080), deep.page_height.max(900)));
+                st.lnkscan
+                    .page_shots
+                    .lock()
+                    .unwrap()
+                    .insert(p.token.clone(), png);
+                // Store exact harvested blocks & rendered HTML for 100% accurate apply-region
+                if let Some(ent) = st.lnkscan.tokens.lock().unwrap().get_mut(&p.token) {
+                    if !deep.html.is_empty() {
                         ent.raw_html = deep.html;
                     }
+                    ent.visual_blocks = deep.blocks.clone();
                 }
                 let img_url = format!(
                     "/api/lnkscan/media?token={}&kind=page&t={}",
                     p.token,
                     chrono::Utc::now().timestamp_millis()
                 );
+                let client_blocks: Vec<Value> = deep
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "id": b.id,
+                            "x": b.x,
+                            "y": b.y,
+                            "w": b.w,
+                            "h": b.h,
+                            "tag": b.tag,
+                            "selector": b.selector,
+                            "text": b.text,
+                            "word_count": b.word_count,
+                        })
+                    })
+                    .collect();
                 Json(json!({
                     "ok": true,
                     "token": p.token,
@@ -1688,7 +2600,7 @@ async fn lnk_visual_pick(State(st): State<AppState>, Json(p): Json<TokenQuery>) 
                     "width": w,
                     "height": h,
                     "image_url": img_url,
-                    "blocks": deep.blocks,
+                    "blocks": client_blocks,
                 }))
                 .into_response()
             } else {
@@ -1716,18 +2628,63 @@ async fn lnk_apply_region(
             .into_response();
     };
 
-    let doc = Html::parse_document(&entry.raw_html);
-    let start_sel = if p.start_selector.trim().is_empty() {
-        None
+    // Priority 1: Exact selected block IDs from Visual Picker (works for all 4 modes: Range, Multi-Block, Lasso, Resizable Box)
+    let (md, wc, cc, excerpt) = if !p.selected_block_ids.is_empty() && !entry.visual_blocks.is_empty()
+    {
+        let id_set: HashSet<usize> = p.selected_block_ids.iter().copied().collect();
+        let chosen: Vec<&VisualBlock> = entry
+            .visual_blocks
+            .iter()
+            .filter(|b| id_set.contains(&b.id))
+            .collect();
+        build_markdown_from_blocks(&entry.title, &chosen)
+    } else if !p.polygon.is_empty() && !entry.visual_blocks.is_empty() {
+        // Priority 2: Freehand polygon geometric filter
+        let pw = p.page_width.unwrap_or(1280.0).max(1.0);
+        let ph = p.page_height.unwrap_or(1800.0).max(1.0);
+        let poly_px: Vec<(f64, f64)> = p.polygon.iter().map(|pt| (pt[0] * pw, pt[1] * ph)).collect();
+        let chosen: Vec<&VisualBlock> = entry
+            .visual_blocks
+            .iter()
+            .filter(|b| {
+                let cx = b.x + b.w * 0.5;
+                let cy = b.y + b.h * 0.5;
+                point_in_polygon(cx, cy, &poly_px)
+                    || point_in_polygon(b.x + 4.0, b.y + 4.0, &poly_px)
+            })
+            .collect();
+        build_markdown_from_blocks(&entry.title, &chosen)
+    } else if let (Some(ref cb), false) = (&p.crop_box, entry.visual_blocks.is_empty()) {
+        // Priority 3: Crop box geometric filter
+        let pw = p.page_width.unwrap_or(1280.0).max(1.0);
+        let ph = p.page_height.unwrap_or(1800.0).max(1.0);
+        let (x0, y0, x1, y1) = (cb.left * pw, cb.top * ph, cb.right * pw, cb.bottom * ph);
+        let chosen: Vec<&VisualBlock> = entry
+            .visual_blocks
+            .iter()
+            .filter(|b| b.x < x1 && (b.x + b.w) > x0 && b.y < y1 && (b.y + b.h) > y0)
+            .collect();
+        build_markdown_from_blocks(&entry.title, &chosen)
     } else {
-        Some(p.start_selector.trim())
+        // Priority 4: CSS selector extraction (Start..End or explicit selectors list)
+        let doc = Html::parse_document(&entry.raw_html);
+        let start_sel = if p.start_selector.trim().is_empty() {
+            None
+        } else {
+            Some(p.start_selector.trim())
+        };
+        let end_sel = if p.end_selector.trim().is_empty() {
+            None
+        } else {
+            Some(p.end_selector.trim())
+        };
+        let sels = if p.selectors.is_empty() {
+            None
+        } else {
+            Some(p.selectors.as_slice())
+        };
+        extract_markdown_from_doc(&doc, &entry.title, start_sel, end_sel, sels)
     };
-    let sels = if p.selectors.is_empty() {
-        None
-    } else {
-        Some(p.selectors.as_slice())
-    };
-    let (md, wc, cc, excerpt) = extract_markdown_from_doc(&doc, &entry.title, start_sel, sels);
 
     let host = entry.host.clone();
     let title = entry.title.clone();
@@ -1777,6 +2734,7 @@ async fn lnk_apply_region(
             host,
             json!({
                 "start_selector": p.start_selector,
+                "end_selector": p.end_selector,
                 "selectors": p.selectors,
             }),
         );
@@ -1935,7 +2893,11 @@ async fn lnk_auth_open(State(st): State<AppState>, Json(p): Json<OpenAuthPayload
         .spawn();
     match spawn {
         Ok(child) => {
-            st.lnkscan.auth_children.lock().unwrap().insert(id.to_string(), child);
+            st.lnkscan
+                .auth_children
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), child);
             Json(json!({
                 "ok": true,
                 "browser": id,
@@ -1952,10 +2914,16 @@ async fn lnk_auth_open(State(st): State<AppState>, Json(p): Json<OpenAuthPayload
     }
 }
 
-async fn lnk_auth_delete(State(st): State<AppState>, Query(q): Query<BrowserQuery>) -> Json<Value> {
+async fn lnk_auth_delete(
+    State(st): State<AppState>,
+    Query(q): Query<BrowserQuery>,
+) -> Json<Value> {
     let id = q.browser.as_deref().unwrap_or("chrome");
     if st.lnkscan.is_auth_browser_open(id) {
-        return Json(json!({ "ok": false, "detail": "Hãy đóng cửa sổ trình duyệt đăng nhập trước khi xóa hồ sơ." }));
+        return Json(json!({
+            "ok": false,
+            "detail": "Hãy đóng cửa sổ trình duyệt đăng nhập trước khi xóa hồ sơ."
+        }));
     }
     let dir = paths().data_dir.join(format!("lnkscan_profile_{}", id));
     if dir.is_dir() {
@@ -1964,7 +2932,10 @@ async fn lnk_auth_delete(State(st): State<AppState>, Query(q): Query<BrowserQuer
     Json(json!({ "ok": true, "browser": id }))
 }
 
-async fn lnk_open_folder(State(st): State<AppState>, Json(p): Json<OpenFolderPayload>) -> Json<Value> {
+async fn lnk_open_folder(
+    State(st): State<AppState>,
+    Json(p): Json<OpenFolderPayload>,
+) -> Json<Value> {
     let cfg = st.lnkscan.load_config();
     let mut target = p
         .path

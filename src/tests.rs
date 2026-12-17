@@ -226,4 +226,73 @@ mod tests {
         assert_eq!(jpg[166], 22);
         assert!(reconstruct_stripped_jpeg(&[0x00, 1, 2]).is_none());
     }
+
+    #[test]
+    fn test_08_lnkscan_video_detect_junk_image_and_br_article() {
+        use crate::server::lnkscan::{
+            canonical_image_key, extract_from_html, is_junk_image_url, is_video_platform_url,
+            point_in_polygon,
+        };
+
+        // 1. Video platform URL detection (including Facebook /share/v/ and /share/r/)
+        assert!(is_video_platform_url(
+            "www.facebook.com",
+            "https://www.facebook.com/share/v/1AS7YkrGig/"
+        ));
+        assert!(is_video_platform_url(
+            "fb.watch",
+            "https://fb.watch/abc123/"
+        ));
+        assert!(is_video_platform_url(
+            "www.youtube.com",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(!is_video_platform_url(
+            "truyenfull.io",
+            "https://truyenfull.io/the-gioi-hoan-my/chuong-1/"
+        ));
+
+        // 2. Junk image filtering & CDN canonical deduplication
+        assert!(is_junk_image_url("https://static.xx.fbcdn.net/rsrc.php/v3/y/r/fb_icon.png"));
+        assert!(is_junk_image_url("https://example.com/favicon.ico"));
+        assert!(is_junk_image_url("https://example.com/assets/logo-white.svg"));
+        assert!(!is_junk_image_url("https://cdn.example.com/gallery/photo_4k.jpg"));
+        assert_eq!(
+            canonical_image_key("https://cdn.example.com/img/a.jpg?w=400&q=80"),
+            canonical_image_key("https://cdn.example.com/img/a.jpg?w=1920&q=100")
+        );
+
+        // 3. Vietnamese <br>-separated webnovel article extraction + boilerplate & junk image stripping
+        let html = r#"
+            <html><head><title>Thế Giới Hoàn Mỹ - Chương 1</title></head>
+            <body>
+              <nav class="navbar">Trang chủ | Thể loại | Đăng nhập</nav>
+              <div class="chapter-c">
+                Đêm tối buông xuống đại hoang, ánh trăng bạc chiếu rọi khắp núi rừng hùng vĩ và tiếng thú gầm vang vọng từ xa.<br><br>
+                Thạch Thôn nằm nép mình dưới tán cây liễu cháy đen cổ thụ, quanh năm được ánh sáng dịu nhẹ che chở khỏi yêu thú.<br><br>
+                Một đứa bé nhỏ tuổi bước ra khỏi nhà gỗ, đôi mắt sáng ngời nhìn về phía chân trời nơi những vì sao lấp lánh rực rỡ.<br><br>
+                <img src="https://static.xx.fbcdn.net/rsrc.php/v3/fb_icon.png" width="32" height="32" />
+                <img src="https://cdn.example.com/art/thach_thon_hd.jpg" width="1280" height="720" />
+                <img src="https://cdn.example.com/art/thach_thon_hd.jpg?w=300" width="300" height="200" />
+              </div>
+              <div class="comments-section">Bình luận rác không nên lọt vào bài viết.</div>
+            </body></html>
+        "#;
+        let base = url::Url::parse("https://truyenfull.io/the-gioi-hoan-my/chuong-1/").unwrap();
+        let entry = extract_from_html("tok1", &base, "truyenfull.io", html, 100, None);
+        let art = entry.article.expect("Should extract <br>-separated webnovel article");
+        assert!(art.word_count >= 45, "Expected >= 45 words, got {}", art.word_count);
+        assert!(art.markdown.contains("Thạch Thôn"), "Markdown missing novel paragraph");
+        assert!(!art.markdown.contains("Bình luận rác"), "Boilerplate comment leaked into markdown");
+        assert_eq!(entry.photos.len(), 1, "Should drop junk icon & dedup CDN variant: {:?}", entry.photos);
+        assert!(entry.photos[0].url.contains("thach_thon_hd.jpg"));
+        assert!(entry.photos[0].full_url.contains("/api/lnkscan/media"));
+        assert_eq!(entry.photos[0].width, 1280);
+        assert_eq!(entry.photos[0].height, 720);
+
+        // 4. Point-in-polygon for freehand lasso selection
+        let tri = vec![(0.0, 0.0), (100.0, 0.0), (50.0, 100.0)];
+        assert!(point_in_polygon(50.0, 30.0, &tri));
+        assert!(!point_in_polygon(95.0, 90.0, &tri));
+    }
 }

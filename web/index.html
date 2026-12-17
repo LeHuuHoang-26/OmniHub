@@ -13,7 +13,7 @@
     } catch (_e) {}
   </script>
   <link rel="stylesheet" href="/static/tokens.css?v=1" />
-  <link rel="stylesheet" href="/static/styles.css?v=30" />
+  <link rel="stylesheet" href="/static/styles.css?v=31" />
 </head>
 <body>
   <div id="hubShell" class="hub-shell" data-active-tab="lumiscan">
@@ -702,18 +702,20 @@
       <div class="lnk-md-head">
         <div>
           <h3 id="lnkPickerTitle">Chọn vùng cần lấy trực tiếp trên ảnh thật</h3>
-          <div id="lnkPickerSub" class="fb-preview-status">Kéo khung chữ nhật hoặc bấm vào khối bắt đầu để cắt gọn nội dung.</div>
+          <div id="lnkPickerSub" class="fb-preview-status">Chọn đầu–cuối, chọn từng khối, khoanh tự do hoặc kéo khung chỉnh 8 góc.</div>
         </div>
         <div class="fb-btn-group">
-          <button id="lnkPickerResetSelBtn" class="btn btn-ghost btn-sm" type="button">Chọn lại</button>
+          <button id="lnkPickerResetSelBtn" class="btn btn-ghost btn-sm" type="button">Xóa chọn</button>
           <button id="lnkPickerCloseBtn" class="btn btn-ghost btn-sm" type="button">&times;</button>
         </div>
       </div>
 
       <div class="lnk-picker-toolbar">
         <div class="lnk-filter-bar" id="lnkPickerModeGroup">
-          <button class="lnk-filter-btn active" data-pick-mode="from-here" type="button">Từ khối này trở xuống</button>
-          <button class="lnk-filter-btn" data-pick-mode="box" type="button">Kéo khung chữ nhật</button>
+          <button class="lnk-filter-btn active" data-pick-mode="range" type="button">Đầu → Cuối</button>
+          <button class="lnk-filter-btn" data-pick-mode="blocks" type="button">Chọn từng khối</button>
+          <button class="lnk-filter-btn" data-pick-mode="lasso" type="button">Khoanh tự do</button>
+          <button class="lnk-filter-btn" data-pick-mode="box" type="button">Khung chỉnh được</button>
         </div>
         <span id="lnkPickerStats" class="badge">Chưa chọn vùng</span>
         <label class="lnk-inline-opt">
@@ -722,13 +724,27 @@
         </label>
         <button id="lnkPickerApplyBtn" class="btn btn-primary btn-sm" type="button" disabled>Áp dụng vùng chọn</button>
       </div>
+      <div id="lnkPickerHint" class="lnk-picker-hint">Bấm khối bắt đầu để chọn từ đó trở xuống; bấm thêm khối kết thúc để cắt bỏ phần bình luận bên dưới.</div>
 
       <div id="lnkPickerStageWrap" class="lnk-picker-stage-wrap">
         <div id="lnkPickerLoader" class="empty-msg">Đang chụp ảnh trang thật bằng Edge/Chrome...</div>
-        <div id="lnkPickerCanvas" class="lnk-picker-canvas hidden">
+        <div id="lnkPickerCanvas" class="lnk-picker-canvas hidden" data-mode="range">
           <img id="lnkPickerImg" class="lnk-picker-img" alt="Ảnh trang web thật" draggable="false" />
           <div id="lnkPickerOverlay" class="lnk-picker-overlay"></div>
-          <div id="lnkPickerDragBox" class="lnk-pick-dragbox hidden"></div>
+          <svg id="lnkPickerLassoSvg" class="lnk-picker-lasso-svg hidden" viewBox="0 0 100 100" preserveAspectRatio="none">
+            <polygon id="lnkPickerLassoPoly" points=""></polygon>
+            <polyline id="lnkPickerLassoLine" points=""></polyline>
+          </svg>
+          <div id="lnkPickerDragBox" class="lnk-pick-dragbox hidden">
+            <span class="lnk-box-handle" data-dir="nw" title="Kéo góc trên-trái"></span>
+            <span class="lnk-box-handle" data-dir="n" title="Kéo cạnh trên"></span>
+            <span class="lnk-box-handle" data-dir="ne" title="Kéo góc trên-phải"></span>
+            <span class="lnk-box-handle" data-dir="e" title="Kéo cạnh phải"></span>
+            <span class="lnk-box-handle" data-dir="se" title="Kéo góc dưới-phải"></span>
+            <span class="lnk-box-handle" data-dir="s" title="Kéo cạnh dưới"></span>
+            <span class="lnk-box-handle" data-dir="sw" title="Kéo góc dưới-trái"></span>
+            <span class="lnk-box-handle" data-dir="w" title="Kéo cạnh trái"></span>
+          </div>
         </div>
       </div>
     </div>
@@ -865,6 +881,6 @@
   </div>
 
   <div id="hubToast" class="hub-toast-container"></div>
-  <script type="module" src="/static/js/shell.js?v=17"></script>
+  <script type="module" src="/static/js/shell.js?v=18"></script>
 </body>
 </html>

@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
     Tao Shortcut (Desktop + Start Menu) va dang ky Windows Installed Apps cho OmniHub Desktop.
-    Tu dong nhan dien 3 phien ban: Python (Py), Rust Core (Core), va Rust Full (Full).
+    Tu dong nhan dien 2 phien ban Rust: Core va Full (kem OCR offline).
 #>
 param(
-    [ValidateSet("Auto", "Py", "Core", "Full")]
+    [ValidateSet("Auto", "Core", "Full")]
     [string]$Edition = "Auto",
     [string]$InstallDir = "",
     [switch]$CreateDesktop,
@@ -32,9 +32,7 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 
 # Tu dong nhan dien phien ban neu -Edition Auto
 if ($Edition -eq "Auto") {
-    if (Test-Path -LiteralPath (Join-Path $InstallDir "_internal")) {
-        $Edition = "Py"
-    } elseif (Test-Path -LiteralPath (Join-Path $InstallDir "models\viesvtr_v7.onnx")) {
+    if (Test-Path -LiteralPath (Join-Path $InstallDir "models\viesvtr_v7.onnx")) {
         $Edition = "Full"
     } else {
         $Edition = "Core"
@@ -42,13 +40,6 @@ if ($Edition -eq "Auto") {
 }
 
 switch ($Edition) {
-    "Py" {
-        $DisplayName = if ($ShortName) { "OmniHub" } else { "OmniHub (Python)" }
-        $RegKeyName  = "OmniHub-Python"
-        $RunValName  = "OmniHub"
-        $Version     = "1.0.0"
-        $Desc        = "OmniHub Desktop (Python Edition) - LumiScan, Telegram, LnkScan, Extension & Bot"
-    }
     "Full" {
         $DisplayName = if ($ShortName) { "OmniHub" } else { "OmniHub (Rust Full)" }
         $RegKeyName  = "OmniHub-Rust-Full"
@@ -67,8 +58,7 @@ switch ($Edition) {
 
 # Tim bieu tuong .ico sac net nhat
 $IconCandidates = @(
-    (Join-Path $InstallDir "assets\omnihub.ico"),
-    (Join-Path $InstallDir "_internal\assets\omnihub.ico")
+    (Join-Path $InstallDir "assets\omnihub.ico")
 )
 $IconPath = "$ExePath,0"
 foreach ($ic in $IconCandidates) {

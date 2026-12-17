@@ -607,10 +607,6 @@ fn find_python_for_bot(target: &Path) -> Option<String> {
             }
         }
     }
-    let omni_venv = PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\.venv\Scripts\python.exe");
-    if omni_venv.is_file() {
-        return Some(omni_venv.to_string_lossy().to_string());
-    }
     which_in_path("python").map(|p| p.to_string_lossy().to_string())
 }
 

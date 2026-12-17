@@ -72,9 +72,9 @@ if (-not $SkipZip) {
     Write-Host "      Core ZIP: $CoreZip ($CoreMb MB)" -ForegroundColor Green
 }
 
-# Build Full edition if onnxruntime.dll + viesvtr_v7.onnx are present on machine
-$OrtDll = "C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\dist\OmniHub\_internal\onnxruntime\capi\onnxruntime.dll"
-$VietOnnx = "C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\models\viesvtr_v7.onnx"
+# Build Full edition if onnxruntime.dll + viesvtr_v7.onnx are present in repo bin/ & models/
+$OrtDll = Join-Path $Root "bin\onnxruntime.dll"
+$VietOnnx = Join-Path $Root "models\viesvtr_v7.onnx"
 if ((Test-Path $OrtDll) -and (Test-Path $VietOnnx)) {
     Write-Host "[4/4] Dang tao goi Full kem OCR tieng Viet offline (ONNX + VieSVTR)..." -ForegroundColor Cyan
     $StageFull = Join-Path $StageBase "OmniHub-Rust-Full"

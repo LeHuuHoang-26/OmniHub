@@ -241,7 +241,6 @@ pub fn find_deno() -> Option<PathBuf> {
     for cand in [
         p.bin_dir.join("deno.exe"),
         p.data_dir.join("bin").join("deno.exe"),
-        PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\bin\deno.exe"),
     ] {
         if cand.is_file() {
             return Some(cand);
@@ -291,8 +290,6 @@ pub fn find_onnxruntime_dll() -> Option<PathBuf> {
         p.bin_dir.join("onnxruntime.dll"),
         p.data_dir.join("bin").join("onnxruntime.dll"),
         p.models_dir.join("onnxruntime.dll"),
-        PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\dist\OmniHub\_internal\onnxruntime\capi\onnxruntime.dll"),
-        PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
     ] {
         if cand.is_file() {
             return Some(cand);
@@ -307,9 +304,6 @@ pub fn find_ocr_model(filename: &str) -> Option<PathBuf> {
         p.models_dir.clone(),
         p.bundle_root.join("models"),
         p.data_dir.join("models"),
-        PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\models"),
-        PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\dist\OmniHub\_internal\rapidocr\models"),
-        PathBuf::from(r"C:\Users\hoang\.gemini\antigravity\scratch\OmniHub\.venv\Lib\site-packages\rapidocr\models"),
     ] {
         let cand = base.join(filename);
         if cand.is_file() {

@@ -113,6 +113,9 @@ pub struct ScannedEntry {
     pub article: Option<LnkArticleData>,
     pub raw_html: String,
     pub visual_blocks: Vec<VisualBlock>,
+    pub cookies: Vec<cdp::CdpCookie>,
+    pub crop_box: Option<[f64; 4]>,
+    pub has_fullres_resolver: bool,
     pub deep_scanned: bool,
     pub used_auth_profile: bool,
     pub domain_rule_active: bool,
@@ -215,6 +218,7 @@ impl LnkScanState {
         &self,
         text: &str,
         deep_scan: bool,
+        drill_down: bool,
         use_auth_profile: Option<bool>,
         max_images: usize,
     ) -> Result<Value, String> {
@@ -246,7 +250,15 @@ impl LnkScanState {
         let mut items = Vec::new();
         for url in urls {
             match self
-                .scan_single_url(&url, deep_scan, eff_auth, &eff_browser, &cfg.cookies_file, max_images)
+                .scan_single_url(
+                    &url,
+                    deep_scan,
+                    drill_down,
+                    eff_auth,
+                    &eff_browser,
+                    &cfg.cookies_file,
+                    max_images,
+                )
                 .await
             {
                 Ok(item_json) => items.push(item_json),
@@ -421,6 +433,7 @@ impl LnkScanState {
         &self,
         raw_url: &str,
         deep_scan: bool,
+        drill_down: bool,
         use_auth_profile: bool,
         preferred_browser: &str,
         cookies_file: &str,
@@ -433,7 +446,7 @@ impl LnkScanState {
         let rules = self.load_domain_rules();
         let domain_rule = rules.get(&host).cloned();
 
-        // 1. Video platforms (YouTube, Facebook /share/v /reel /videos, TikTok, Instagram, X, Bilibili...)
+        // 1. Video platforms when NOT explicitly running deep_scan (YouTube, Facebook /share/v /reel /videos, TikTok, IG, X...)
         if !deep_scan && is_video_platform_url(&host, raw_url) {
             if let Ok(info) = self.probe_video_with_ytdlp(raw_url, cookies_file).await {
                 let thumb = info.thumbnail.clone();
@@ -478,6 +491,9 @@ impl LnkScanState {
                     article: None,
                     raw_html: String::new(),
                     visual_blocks: Vec::new(),
+                    cookies: Vec::new(),
+                    crop_box: None,
+                    has_fullres_resolver: false,
                     deep_scanned: false,
                     used_auth_profile: false,
                     domain_rule_active: false,
@@ -547,6 +563,9 @@ impl LnkScanState {
                     article: None,
                     raw_html: String::new(),
                     visual_blocks: Vec::new(),
+                    cookies: Vec::new(),
+                    crop_box: None,
+                    has_fullres_resolver: false,
                     deep_scanned: false,
                     used_auth_profile: false,
                     domain_rule_active: false,
@@ -558,9 +577,9 @@ impl LnkScanState {
             // For Facebook / IG / TikTok when yt-dlp failed (e.g. login-gated), fall through to CDP deep scan!
         }
 
-        let force_cdp = deep_scan || is_js_heavy_or_blocked_host(&host);
+        let force_cdp = deep_scan || drill_down || is_js_heavy_or_blocked_host(&host);
         if force_cdp {
-            if let Ok(entry) = self
+            match self
                 .scan_via_cdp(
                     &token,
                     raw_url,
@@ -568,16 +587,24 @@ impl LnkScanState {
                     &host,
                     use_auth_profile,
                     preferred_browser,
+                    cookies_file,
                     max_images,
+                    drill_down,
                     domain_rule.as_ref(),
                 )
                 .await
             {
-                let res = serialize_scanned(&entry);
-                self.tokens.lock().unwrap().insert(token, entry);
-                return Ok(res);
-            } else if deep_scan {
-                return Err("Không quét sâu được trang web (hãy kiểm tra trình duyệt hoặc đóng cửa sổ đăng nhập đang mở).".to_string());
+                Ok(entry) => {
+                    let res = serialize_scanned(&entry);
+                    self.tokens.lock().unwrap().insert(token, entry);
+                    return Ok(res);
+                }
+                Err(cdp_err) => {
+                    // Never silently swallow auth/CDP errors when deep_scan was requested or on login-gated SPA hosts like PikPak
+                    if deep_scan || drill_down || host.contains("pikpak") {
+                        return Err(cdp_err);
+                    }
+                }
             }
         }
 
@@ -638,6 +665,9 @@ impl LnkScanState {
                 article: None,
                 raw_html: String::new(),
                 visual_blocks: Vec::new(),
+                cookies: Vec::new(),
+                crop_box: None,
+                has_fullres_resolver: false,
                 deep_scanned: false,
                 used_auth_profile: false,
                 domain_rule_active: false,
@@ -672,6 +702,9 @@ impl LnkScanState {
                 article: None,
                 raw_html: String::new(),
                 visual_blocks: Vec::new(),
+                cookies: Vec::new(),
+                crop_box: None,
+                has_fullres_resolver: false,
                 deep_scanned: false,
                 used_auth_profile: false,
                 domain_rule_active: false,
@@ -706,7 +739,9 @@ impl LnkScanState {
                     &final_host,
                     use_auth_profile,
                     preferred_browser,
+                    cookies_file,
                     max_images,
+                    drill_down,
                     domain_rule.as_ref(),
                 )
                 .await
@@ -730,16 +765,16 @@ impl LnkScanState {
         host: &str,
         use_auth_profile: bool,
         preferred_browser: &str,
+        cookies_file: &str,
         max_images: usize,
+        drill_down: bool,
         domain_rule: Option<&Value>,
     ) -> Result<ScannedEntry, String> {
         let has_saved_prof = use_auth_profile
             && cdp::find_chromium_exe(Some(preferred_browser))
                 .map(|(bid, _, _)| {
-                    paths()
-                        .data_dir
-                        .join(format!("lnkscan_profile_{}", bid))
-                        .is_dir()
+                    let dir = paths().data_dir.join(format!("lnkscan_profile_{}", bid));
+                    dir.is_dir() && get_dir_size_bytes(&dir) > 4096
                 })
                 .unwrap_or(false);
         let deep = cdp::deep_scan_url(
@@ -748,59 +783,175 @@ impl LnkScanState {
             Some(preferred_browser),
             max_images,
             false,
+            drill_down,
         )
         .await?;
         let mut entry =
             extract_from_html(token, parsed, host, &deep.html, max_images, domain_rule);
         entry.deep_scanned = true;
         entry.used_auth_profile = has_saved_prof;
+        entry.cookies = deep.cookies;
+        entry.has_fullres_resolver = drill_down || !deep.api_images.is_empty();
         if !deep.title.trim().is_empty() && deep.title.trim().to_lowercase() != "error" {
             entry.title = deep.title;
         }
-        // Merge CDP-verified clean images (with true naturalWidth/naturalHeight & deduplication)
-        let mut seen_keys: HashSet<String> = entry
-            .photos
-            .iter()
-            .map(|p| canonical_image_key(&p.url))
-            .collect();
-        for ci in deep.extra_images {
-            if entry.photos.len() >= max_images {
-                break;
-            }
-            if is_junk_image_url(&ci.url) {
-                continue;
-            }
-            let key = canonical_image_key(&ci.url);
-            if let Some(existing) = entry
-                .photos
-                .iter_mut()
-                .find(|p| canonical_image_key(&p.url) == key)
-            {
-                if (ci.width as u64 * ci.height as u64) > (existing.width as u64 * existing.height as u64)
-                {
-                    existing.url = ci.url;
-                    existing.width = ci.width;
-                    existing.height = ci.height;
+
+        // Priority A: Clean cloud-drive/SPA API images (PikPak share/files JSON!) ->
+        // REPLACE noisy DOM UI/banner/avatar images completely!
+        if !deep.api_images.is_empty() {
+            let mut clean_photos = Vec::new();
+            let mut seen_api_keys = HashSet::new();
+            for ci in deep.api_images {
+                if clean_photos.len() >= max_images {
+                    break;
                 }
-            } else if seen_keys.insert(key) {
-                let idx = entry.photos.len();
-                entry.photos.push(LnkPhotoItem {
-                    index: idx,
-                    url: ci.url,
-                    alt: ci.alt,
-                    width: ci.width,
-                    height: ci.height,
-                    preview_url: format!(
-                        "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
-                        token, idx
-                    ),
-                    full_url: format!(
-                        "/api/lnkscan/media?token={}&kind=photo&idx={}&size=full",
-                        token, idx
-                    ),
-                });
+                if is_junk_image_url(&ci.url) {
+                    continue;
+                }
+                let key = canonical_image_key(&ci.url);
+                if seen_api_keys.insert(key) {
+                    let idx = clean_photos.len();
+                    clean_photos.push(LnkPhotoItem {
+                        index: idx,
+                        url: ci.url,
+                        alt: ci.alt,
+                        width: ci.width,
+                        height: ci.height,
+                        preview_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
+                            token, idx
+                        ),
+                        full_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx={}&size=full",
+                            token, idx
+                        ),
+                    });
+                }
+            }
+            if !clean_photos.is_empty() {
+                entry.photos = clean_photos;
+                entry.thumb_url = entry.photos[0].url.clone();
+            }
+        } else {
+            // Merge CDP-verified clean DOM images (with true naturalWidth/naturalHeight & deduplication)
+            let mut seen_keys: HashSet<String> = entry
+                .photos
+                .iter()
+                .map(|p| canonical_image_key(&p.url))
+                .collect();
+            for ci in deep.extra_images {
+                if entry.photos.len() >= max_images {
+                    break;
+                }
+                if is_junk_image_url(&ci.url) {
+                    continue;
+                }
+                let key = canonical_image_key(&ci.url);
+                if let Some(existing) = entry
+                    .photos
+                    .iter_mut()
+                    .find(|p| canonical_image_key(&p.url) == key)
+                {
+                    if (ci.width as u64 * ci.height as u64)
+                        >= (existing.width as u64 * existing.height as u64)
+                    {
+                        existing.url = ci.url;
+                        existing.width = ci.width;
+                        existing.height = ci.height;
+                    }
+                } else if seen_keys.insert(key) {
+                    let idx = entry.photos.len();
+                    entry.photos.push(LnkPhotoItem {
+                        index: idx,
+                        url: ci.url,
+                        alt: ci.alt,
+                        width: ci.width,
+                        height: ci.height,
+                        preview_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx={}&size=thumb",
+                            token, idx
+                        ),
+                        full_url: format!(
+                            "/api/lnkscan/media?token={}&kind=photo&idx={}&size=full",
+                            token, idx
+                        ),
+                    });
+                }
             }
         }
+
+        // Merge captured CDP/API videos (PikPak videos, `<video>` DOM, direct `.mp4`/`.m3u8` network streams)
+        if !deep.videos.is_empty() {
+            for v in deep.videos {
+                if !entry.videos.contains(&v.url) {
+                    entry.videos.push(v.url.clone());
+                }
+                if entry.direct_video_url.is_empty() && !v.url.contains(".m3u8") {
+                    entry.direct_video_url = v.url.clone();
+                }
+                if entry.direct_video_hd_url.is_empty() && !v.hd_url.is_empty() && !v.hd_url.contains(".m3u8") {
+                    entry.direct_video_hd_url = v.hd_url.clone();
+                }
+                if entry.duration.is_none() && v.duration.is_some() {
+                    entry.duration = v.duration;
+                }
+                if (entry.thumb_url.is_empty() || is_junk_image_url(&entry.thumb_url))
+                    && !v.thumbnail.is_empty()
+                {
+                    entry.thumb_url = v.thumbnail.clone();
+                }
+            }
+            if entry.kind != "video" && !entry.videos.is_empty() {
+                entry.kind = "video".to_string();
+            }
+        }
+
+        // If this is a video platform (YouTube/FB/TikTok/IG/X) and CDP didn't yield direct playable video yet,
+        // run yt-dlp using a temp Netscape cookies.txt exported from the logged-in CDP session!
+        if is_video_platform_url(host, raw_url) && entry.direct_video_url.is_empty() {
+            let mut temp_ck: Option<PathBuf> = None;
+            let eff_ck = if !cookies_file.trim().is_empty() && PathBuf::from(cookies_file.trim()).is_file() {
+                cookies_file.to_string()
+            } else if !entry.cookies.is_empty() {
+                let p = std::env::temp_dir().join(format!("omnihub_ck_{}.txt", token));
+                if cdp::write_netscape_cookies(&entry.cookies, &p).is_ok() {
+                    temp_ck = Some(p.clone());
+                    p.to_string_lossy().to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            if let Ok(info) = self.probe_video_with_ytdlp(raw_url, &eff_ck).await {
+                if !info.title.is_empty() {
+                    entry.title = info.title;
+                }
+                if !info.description.is_empty() {
+                    entry.description = info.description;
+                }
+                if entry.duration.is_none() {
+                    entry.duration = info.duration;
+                }
+                if !info.sd_url.is_empty() {
+                    entry.direct_video_url = info.sd_url;
+                }
+                if !info.hd_url.is_empty() {
+                    entry.direct_video_hd_url = info.hd_url;
+                }
+                if !info.thumbnail.is_empty() && !is_junk_image_url(&info.thumbnail) {
+                    entry.thumb_url = info.thumbnail;
+                }
+                if !entry.videos.iter().any(|x| x == raw_url) {
+                    entry.videos.push(raw_url.to_string());
+                }
+                entry.kind = "video".to_string();
+            }
+            if let Some(p) = temp_ck {
+                let _ = fs::remove_file(p);
+            }
+        }
+
         if entry.thumb_url.is_empty() || is_junk_image_url(&entry.thumb_url) {
             entry.thumb_url = entry
                 .photos
@@ -863,11 +1014,11 @@ impl LnkScanState {
                 } else {
                     entry.photos.get(idx)?.url.clone()
                 };
-                Some((url, entry.url.clone()))
+                Some((url, entry.url.clone(), entry.cookies.clone()))
             })
         };
 
-        let Some((target_url, referer)) = target_info else {
+        let Some((target_url, referer, cookies)) = target_info else {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "detail": "Không tìm thấy media xem trước." })),
@@ -875,9 +1026,12 @@ impl LnkScanState {
                 .into_response();
         };
 
-        // Streaming HTTP Range proxy for direct video preview (SD/HD)
+        // Streaming HTTP Range proxy for direct video preview (SD/HD) with session cookies
         if kind == "video" || kind == "video_hd" {
             let mut req = self.http.get(&target_url).header(header::REFERER, &referer);
+            if let Some(ck_hdr) = cdp::format_cookie_header(&cookies, &target_url) {
+                req = req.header(header::COOKIE, ck_hdr);
+            }
             if let Some(range) = req_headers.get(header::RANGE) {
                 req = req.header(header::RANGE, range);
             }
@@ -934,13 +1088,11 @@ impl LnkScanState {
         let (raw_bytes, raw_mime) = if let Some(hit) = cached_raw {
             hit
         } else {
-            let Ok(resp) = self
-                .http
-                .get(&target_url)
-                .header(header::REFERER, &referer)
-                .send()
-                .await
-            else {
+            let mut img_req = self.http.get(&target_url).header(header::REFERER, &referer);
+            if let Some(ck_hdr) = cdp::format_cookie_header(&cookies, &target_url) {
+                img_req = img_req.header(header::COOKIE, ck_hdr);
+            }
+            let Ok(resp) = img_req.send().await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             if !resp.status().is_success() {
@@ -1154,18 +1306,32 @@ impl LnkScanState {
                                 Some(&auth_browser),
                                 20,
                                 true,
+                                false,
                             )
                             .await
                             {
                                 if let Some(png) = deep.screenshot_png {
+                                    // Crop screenshot PNG to user's selected region if crop_box was applied
+                                    let cropped_img = image::load_from_memory(&png).ok().map(|im| {
+                                        if let Some(cb) = entry.as_ref().and_then(|e| e.crop_box) {
+                                            crop_image_by_norm_box(&im, cb)
+                                        } else {
+                                            im
+                                        }
+                                    });
                                     if want_long {
                                         let p = out_dir.join(format!("{}_full.png", base_name));
-                                        if fs::write(&p, &png).is_ok() {
+                                        let ok = if let Some(ref im) = cropped_img {
+                                            im.save(&p).is_ok()
+                                        } else {
+                                            fs::write(&p, &png).is_ok()
+                                        };
+                                        if ok {
                                             saved.push(p.to_string_lossy().to_string());
                                         }
                                     }
                                     if want_slices {
-                                        if let Ok(im) = image::load_from_memory(&png) {
+                                        if let Some(im) = cropped_img {
                                             let (w, h) = im.dimensions();
                                             let slice_dir =
                                                 out_dir.join(format!("{}_slices", base_name));
@@ -1201,6 +1367,7 @@ impl LnkScanState {
                 "images" => {
                     let photos = entry.as_ref().map(|e| e.photos.clone()).unwrap_or_default();
                     let referer = entry.as_ref().map(|e| e.url.clone()).unwrap_or_default();
+                    let entry_cookies = entry.as_ref().map(|e| e.cookies.clone()).unwrap_or_default();
                     let chosen: Vec<LnkPhotoItem> = if let Some(ref idxs) = photo_indices {
                         let set: HashSet<usize> = idxs.iter().copied().collect();
                         photos
@@ -1221,6 +1388,9 @@ impl LnkScanState {
                             let mut req = http.get(&p.url);
                             if !referer.is_empty() {
                                 req = req.header(header::REFERER, &referer);
+                            }
+                            if let Some(ck_hdr) = cdp::format_cookie_header(&entry_cookies, &p.url) {
+                                req = req.header(header::COOKIE, ck_hdr);
                             }
                             if let Ok(resp) = req.send().await {
                                 if resp.status().is_success() {
@@ -1279,6 +1449,58 @@ impl LnkScanState {
                     }
                 }
                 "video" => {
+                    let entry_cookies = entry.as_ref().map(|e| e.cookies.clone()).unwrap_or_default();
+                    let direct_dl = entry
+                        .as_ref()
+                        .map(|e| {
+                            if !e.direct_video_hd_url.is_empty() {
+                                e.direct_video_hd_url.clone()
+                            } else {
+                                e.direct_video_url.clone()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let is_cloud_direct = entry
+                        .as_ref()
+                        .map(|e| !is_video_platform_url(&e.host, &e.url) && !direct_dl.is_empty() && !direct_dl.contains(".m3u8"))
+                        .unwrap_or(false);
+
+                    if is_cloud_direct {
+                        // Direct authenticated download for PikPak / Google Drive / direct MP4 streams
+                        set_task_status(
+                            &tasks_arc,
+                            &tid,
+                            "running",
+                            25.0,
+                            "Đang tải video trực tiếp (có phiên đăng nhập)...",
+                            None,
+                            None,
+                        );
+                        let mut req = http.get(&direct_dl).header(header::REFERER, &eff_url);
+                        if let Some(ck_hdr) = cdp::format_cookie_header(&entry_cookies, &direct_dl) {
+                            req = req.header(header::COOKIE, ck_hdr);
+                        }
+                        match req.send().await {
+                            Ok(resp) if resp.status().is_success() => {
+                                let vpath = out_dir.join(format!("{}.mp4", base_name));
+                                match resp.bytes().await {
+                                    Ok(b) if !b.is_empty() => {
+                                        if fs::write(&vpath, &b).is_ok() {
+                                            Ok((
+                                                vec![vpath.to_string_lossy().to_string()],
+                                                format!("Tải video hoàn tất ({:.1} MB)", b.len() as f64 / (1024.0 * 1024.0)),
+                                            ))
+                                        } else {
+                                            Err("Không ghi được file video xuống đĩa.".to_string())
+                                        }
+                                    }
+                                    _ => Err("Luồng video trống hoặc bị ngắt.".to_string()),
+                                }
+                            }
+                            Ok(r) => Err(format!("Máy chủ từ chối tải video (HTTP {}).", r.status())),
+                            Err(e) => Err(format!("Lỗi tải video trực tiếp: {}", e)),
+                        }
+                    } else {
                     let ytdlp_path = match find_ytdlp() {
                         Some(p) => Ok(p),
                         None => {
@@ -1305,6 +1527,7 @@ impl LnkScanState {
                                 None,
                                 None,
                             );
+                            let mut temp_ck: Option<PathBuf> = None;
                             let mut cmd = Command::new(ytdlp);
                             cmd.args([
                                 "--no-playlist",
@@ -1335,6 +1558,12 @@ impl LnkScanState {
                                 && PathBuf::from(&cookies_file).is_file()
                             {
                                 cmd.args(["--cookies", cookies_file.trim()]);
+                            } else if !entry_cookies.is_empty() {
+                                let ck_tmp = std::env::temp_dir().join(format!("omnihub_dlck_{}.txt", tid));
+                                if cdp::write_netscape_cookies(&entry_cookies, &ck_tmp).is_ok() {
+                                    cmd.args(["--cookies", &ck_tmp.to_string_lossy()]);
+                                    temp_ck = Some(ck_tmp);
+                                }
                             }
                             cmd.arg(&eff_url).creation_flags(CREATE_NO_WINDOW);
                             if let Some(deno) = find_deno() {
@@ -1343,7 +1572,7 @@ impl LnkScanState {
                                     cmd.env("PATH", format!("{};{}", d.display(), cp));
                                 }
                             }
-                            match cmd.output().await {
+                            let out_res = match cmd.output().await {
                                 Ok(o) if o.status.success() => Ok((
                                     vec![out_dir.to_string_lossy().to_string()],
                                     "Tải video hoàn tất".to_string(),
@@ -1358,9 +1587,14 @@ impl LnkScanState {
                                     })
                                 }
                                 Err(e) => Err(format!("Không chạy được yt-dlp: {}", e)),
+                            };
+                            if let Some(p) = temp_ck {
+                                let _ = fs::remove_file(p);
                             }
+                            out_res
                         }
                         Err(e) => Err(e),
+                    }
                     }
                 }
                 _ => Err("Loại xuất không hỗ trợ.".to_string()),
@@ -2105,10 +2339,41 @@ pub(crate) fn extract_from_html(
         article,
         raw_html: html_text.to_string(),
         visual_blocks: Vec::new(),
+        cookies: Vec::new(),
+        crop_box: domain_rule
+            .and_then(|r| r.get("crop_box"))
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 4)
+            .map(|a| {
+                [
+                    a[0].as_f64().unwrap_or(0.0),
+                    a[1].as_f64().unwrap_or(0.0),
+                    a[2].as_f64().unwrap_or(1.0),
+                    a[3].as_f64().unwrap_or(1.0),
+                ]
+            }),
+        has_fullres_resolver: false,
         deep_scanned: false,
         used_auth_profile: false,
         domain_rule_active: rule_applied,
     }
+}
+
+pub(crate) fn crop_image_by_norm_box(
+    im: &image::DynamicImage,
+    cb: [f64; 4],
+) -> image::DynamicImage {
+    let (w, h) = im.dimensions();
+    let x0 = ((cb[0].clamp(0.0, 0.98)) * w as f64).round() as u32;
+    let y0 = ((cb[1].clamp(0.0, 0.98)) * h as f64).round() as u32;
+    let x1 = ((cb[2].clamp(0.02, 1.0)) * w as f64).round() as u32;
+    let y1 = ((cb[3].clamp(0.02, 1.0)) * h as f64).round() as u32;
+    let cw = x1.saturating_sub(x0).max(32).min(w.saturating_sub(x0));
+    let ch = y1.saturating_sub(y0).max(32).min(h.saturating_sub(y0));
+    if cw < 32 || ch < 32 {
+        return im.clone();
+    }
+    im.crop_imm(x0, y0, cw, ch)
 }
 
 fn serialize_scanned(e: &ScannedEntry) -> Value {
@@ -2200,7 +2465,7 @@ fn serialize_scanned(e: &ScannedEntry) -> Value {
         "videos": e.videos,
         "deep_scanned": e.deep_scanned,
         "used_auth_profile": e.used_auth_profile,
-        "has_fullres_resolver": e.deep_scanned,
+        "has_fullres_resolver": e.has_fullres_resolver || e.deep_scanned,
         "domain_rule_active": e.domain_rule_active,
         "article": e.article.as_ref().map(|a| json!({
             "title": a.title,
@@ -2334,6 +2599,8 @@ struct ScanPayload {
     #[serde(default)]
     deep_scan: bool,
     #[serde(default)]
+    drill_down: bool,
+    #[serde(default)]
     use_auth_profile: Option<bool>,
     #[serde(default = "def_max_img")]
     max_images: usize,
@@ -2452,6 +2719,7 @@ async fn lnk_scan(State(st): State<AppState>, Json(p): Json<ScanPayload>) -> Res
         .scan_text(
             &p.text,
             p.deep_scan,
+            p.drill_down,
             p.use_auth_profile,
             p.max_images.clamp(20, 1500),
         )
@@ -2551,6 +2819,7 @@ async fn lnk_visual_pick(State(st): State<AppState>, Json(p): Json<TokenQuery>) 
         Some(&cfg.auth_browser),
         50,
         true,
+        false,
     )
     .await
     {
@@ -2704,6 +2973,59 @@ async fn lnk_apply_region(
         .map(|a| a.is_webnovel)
         .unwrap_or(false);
 
+    // Compute normalized crop_box for PNG/slice export from explicit crop_box, polygon bbox, or chosen blocks bbox
+    let pw_norm = p.page_width.unwrap_or(1280.0).max(1.0);
+    let ph_norm = p.page_height.unwrap_or(1800.0).max(1.0);
+    let eff_crop_box: Option<[f64; 4]> = if let Some(ref cb) = p.crop_box {
+        Some([
+            cb.left.clamp(0.0, 1.0),
+            cb.top.clamp(0.0, 1.0),
+            cb.right.clamp(0.0, 1.0),
+            cb.bottom.clamp(0.0, 1.0),
+        ])
+    } else if p.polygon.len() >= 3 {
+        let mut l = 1.0f64;
+        let mut t = 1.0f64;
+        let mut r = 0.0f64;
+        let mut b = 0.0f64;
+        for pt in &p.polygon {
+            l = l.min(pt[0]);
+            t = t.min(pt[1]);
+            r = r.max(pt[0]);
+            b = b.max(pt[1]);
+        }
+        Some([l.clamp(0.0, 1.0), t.clamp(0.0, 1.0), r.clamp(0.0, 1.0), b.clamp(0.0, 1.0)])
+    } else if !p.selected_block_ids.is_empty() && !entry.visual_blocks.is_empty() {
+        let id_set: HashSet<usize> = p.selected_block_ids.iter().copied().collect();
+        let mut l = 1.0f64;
+        let mut t = 1.0f64;
+        let mut r = 0.0f64;
+        let mut b = 0.0f64;
+        let mut any = false;
+        for blk in &entry.visual_blocks {
+            if id_set.contains(&blk.id) {
+                any = true;
+                l = l.min(blk.x / pw_norm);
+                t = t.min(blk.y / ph_norm);
+                r = r.max((blk.x + blk.w) / pw_norm);
+                b = b.max((blk.y + blk.h) / ph_norm);
+            }
+        }
+        if any {
+            Some([
+                (l - 0.015).clamp(0.0, 1.0),
+                (t - 0.01).clamp(0.0, 1.0),
+                (r + 0.015).clamp(0.0, 1.0),
+                (b + 0.01).clamp(0.0, 1.0),
+            ])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    entry.crop_box = eff_crop_box;
     entry.article = Some(LnkArticleData {
         title,
         author: String::new(),
@@ -2736,6 +3058,7 @@ async fn lnk_apply_region(
                 "start_selector": p.start_selector,
                 "end_selector": p.end_selector,
                 "selectors": p.selectors,
+                "crop_box": eff_crop_box,
             }),
         );
         let _ = atomic_write_json(&st.lnkscan.rules_path, &rules);
@@ -2801,7 +3124,7 @@ async fn lnk_put_settings(
     Json(json!(st.lnkscan.save_config(&cfg)))
 }
 
-async fn lnk_auth_status(State(st): State<AppState>, Query(q): Query<BrowserQuery>) -> Json<Value> {
+fn build_auth_status_json(st: &AppState, browser_override: Option<&str>) -> Value {
     let cfg = st.lnkscan.load_config();
     let browsers = cdp::list_chromium_browsers();
     let configured = if cfg.auth_browser.trim().is_empty() {
@@ -2809,9 +3132,7 @@ async fn lnk_auth_status(State(st): State<AppState>, Query(q): Query<BrowserQuer
     } else {
         cfg.auth_browser.clone()
     };
-    let req_b = q
-        .browser
-        .as_deref()
+    let req_b = browser_override
         .filter(|b| !b.is_empty() && *b != "auto")
         .or_else(|| {
             if configured != "auto" {
@@ -2853,7 +3174,8 @@ async fn lnk_auth_status(State(st): State<AppState>, Query(q): Query<BrowserQuer
     let has_profile = sel_bytes > 4096;
     let login_open = st.lnkscan.is_auth_browser_open(sel_id);
 
-    Json(json!({
+    json!({
+        "ok": true,
         "has_profile": has_profile,
         "login_open": login_open,
         "size_mb": sel_mb,
@@ -2863,15 +3185,27 @@ async fn lnk_auth_status(State(st): State<AppState>, Query(q): Query<BrowserQuer
         "browser_available": browser_available,
         "path": sel_dir.to_string_lossy(),
         "available_browsers": avail_list,
-    }))
+    })
+}
+
+async fn lnk_auth_status(State(st): State<AppState>, Query(q): Query<BrowserQuery>) -> Json<Value> {
+    Json(build_auth_status_json(&st, q.browser.as_deref()))
 }
 
 async fn lnk_auth_open(State(st): State<AppState>, Json(p): Json<OpenAuthPayload>) -> Response {
     let browsers = cdp::list_chromium_browsers();
+    let cfg = st.lnkscan.load_config();
     let picked = p
         .browser
         .as_deref()
         .filter(|b| !b.is_empty() && *b != "auto")
+        .or_else(|| {
+            if !cfg.auth_browser.is_empty() && cfg.auth_browser != "auto" {
+                Some(cfg.auth_browser.as_str())
+            } else {
+                None
+            }
+        })
         .and_then(|wanted| browsers.iter().find(|b| b.0 == wanted))
         .or_else(|| browsers.first());
     let Some((id, name, exe)) = picked else {
@@ -2888,6 +3222,7 @@ async fn lnk_auth_open(State(st): State<AppState>, Json(p): Json<OpenAuthPayload
             &format!("--user-data-dir={}", profile_dir.display()),
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-background-mode",
             &p.url,
         ])
         .spawn();
@@ -2898,13 +3233,8 @@ async fn lnk_auth_open(State(st): State<AppState>, Json(p): Json<OpenAuthPayload
                 .lock()
                 .unwrap()
                 .insert(id.to_string(), child);
-            Json(json!({
-                "ok": true,
-                "browser": id,
-                "name": name,
-                "path": profile_dir.to_string_lossy(),
-            }))
-            .into_response()
+            // Return COMPLETE auth status JSON so UI never wipes browser pills or status!
+            Json(build_auth_status_json(&st, Some(id))).into_response()
         }
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,

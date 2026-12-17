@@ -295,4 +295,102 @@ mod tests {
         assert!(point_in_polygon(50.0, 30.0, &tri));
         assert!(!point_in_polygon(95.0, 90.0, &tri));
     }
+
+    #[test]
+    fn test_09_lnkscan_pikpak_api_cookies_fullres_and_crop() {
+        use crate::server::lnkscan::cdp::{
+            format_cookie_header, parse_media_api_json, upgrade_image_url_fullres,
+            write_netscape_cookies, CdpCookie,
+        };
+        use crate::server::lnkscan::crop_image_by_norm_box;
+        use image::{DynamicImage, GenericImageView};
+
+        // 1. PikPak share/detail JSON parsing (images + videos, skipping folders)
+        let pikpak_json = r#"{
+            "files": [
+                { "kind": "drive#folder", "name": "Album 2026" },
+                {
+                    "kind": "drive#file",
+                    "name": "wall_4k.jpg",
+                    "mime_type": "image/jpeg",
+                    "thumbnail_link": "https://cdn.mypikpak.com/thumb/wall.jpg?x-oss-process=image/resize,w_300",
+                    "web_content_link": "https://dl.mypikpak.com/orig/wall_4k.jpg?token=abc",
+                    "image_media_metadata": { "width": 3840, "height": 2160 }
+                },
+                {
+                    "kind": "drive#file",
+                    "name": "demo_clip.mp4",
+                    "mime_type": "video/mp4",
+                    "thumbnail_link": "https://cdn.mypikpak.com/thumb/clip.jpg",
+                    "web_content_link": "https://dl.mypikpak.com/orig/demo_clip.mp4",
+                    "video_media_metadata": { "width": 1920, "height": 1080, "duration": 125000 },
+                    "medias": [
+                        { "link": { "url": "https://dl.mypikpak.com/sd/demo_720.mp4" }, "video": { "width": 1280, "height": 720, "duration": 125 } },
+                        { "link": { "url": "https://dl.mypikpak.com/hd/demo_1080.mp4" }, "video": { "width": 1920, "height": 1080, "duration": 125 } }
+                    ]
+                }
+            ]
+        }"#;
+        let (imgs, vids) =
+            parse_media_api_json("https://api-drive.mypikpak.com/drive/v1/share/detail", pikpak_json);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].url, "https://dl.mypikpak.com/orig/wall_4k.jpg?token=abc");
+        assert_eq!((imgs[0].width, imgs[0].height), (3840, 2160));
+        assert_eq!(imgs[0].alt, "wall_4k.jpg");
+
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0].url, "https://dl.mypikpak.com/sd/demo_720.mp4");
+        assert_eq!(vids[0].hd_url, "https://dl.mypikpak.com/hd/demo_1080.mp4");
+        assert_eq!(vids[0].duration, Some(125.0));
+
+        // 2. Full-res URL upgrades
+        assert_eq!(
+            upgrade_image_url_fullres("https://cdn.mypikpak.com/a.jpg?x-oss-process=image/resize,w_300&sig=1"),
+            "https://cdn.mypikpak.com/a.jpg?sig=1"
+        );
+        assert_eq!(
+            upgrade_image_url_fullres("https://pbs.twimg.com/media/AbC?format=jpg&name=small"),
+            "https://pbs.twimg.com/media/AbC?format=jpg&name=orig"
+        );
+        assert_eq!(
+            upgrade_image_url_fullres("https://blog.example.com/wp-content/pic-300x200.jpg"),
+            "https://blog.example.com/wp-content/pic.jpg"
+        );
+
+        // 3. Session cookie header matching & Netscape export
+        let cookies = vec![
+            CdpCookie {
+                name: "sid".into(),
+                value: "secret123".into(),
+                domain: ".mypikpak.com".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 2_000_000_000.0,
+            },
+            CdpCookie {
+                name: "other".into(),
+                value: "nope".into(),
+                domain: "other.org".into(),
+                path: "/".into(),
+                secure: false,
+                http_only: false,
+                expires: 0.0,
+            },
+        ];
+        assert_eq!(
+            format_cookie_header(&cookies, "https://dl.mypikpak.com/orig/wall_4k.jpg"),
+            Some("sid=secret123".to_string())
+        );
+        let tmp_ck = std::env::temp_dir().join("omnihub_test_netscape_ck.txt");
+        write_netscape_cookies(&cookies, &tmp_ck).unwrap();
+        let ck_txt = std::fs::read_to_string(&tmp_ck).unwrap();
+        let _ = std::fs::remove_file(&tmp_ck);
+        assert!(ck_txt.contains(".mypikpak.com\tTRUE\t/\tTRUE\t2000000000\tsid\tsecret123"));
+
+        // 4. Normalized crop_box PNG cropping
+        let img = DynamicImage::new_rgb8(400, 400);
+        let cropped = crop_image_by_norm_box(&img, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(cropped.dimensions(), (200, 200));
+    }
 }

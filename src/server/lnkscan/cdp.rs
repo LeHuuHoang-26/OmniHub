@@ -1,13 +1,17 @@
 //! Lightweight Chromium DevTools Protocol (CDP) deep-scan helper for LnkScan.
-//! Launches the user's installed Chrome/Edge/Brave/CocCoc in `--headless=new` mode on a free port,
-//! forces `deviceScaleFactor: 1` for exact 1:1 block-to-screenshot pixel alignment,
-//! auto-scrolls SPA/lazy-load pages, filters junk UI icons, and harvests granular content blocks.
+//! - Launches Chrome/Edge/Brave/CocCoc in `--headless=new` with optional saved auth profile
+//! - Intercepts Network API JSON (PikPak share/files, SPA galleries) & direct video streams
+//! - Scrolls both `window` AND inner virtualized scroll containers (PikPak, Drive, FB)
+//! - Exports session cookies via `Network.getAllCookies` for authenticated media/yt-dlp fetches
+//! - Harvests granular paragraph & `<br>`-separated text-line blocks via `Range.getBoundingClientRect()`
+//!   at `deviceScaleFactor: 1` for 1:1 Visual Region Picker alignment.
 
 use crate::paths::paths;
 use crate::win_sys::{create_child_job_for_pid, kill_pid, CREATE_NO_WINDOW};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -15,6 +19,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
+use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualBlock {
@@ -43,9 +48,43 @@ pub struct CdpImageItem {
     pub alt: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpVideoItem {
+    pub url: String,
+    #[serde(default)]
+    pub hd_url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub thumbnail: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub expires: f64,
+}
+
 pub struct DeepScanResult {
     pub html: String,
     pub extra_images: Vec<CdpImageItem>,
+    pub api_images: Vec<CdpImageItem>,
+    pub videos: Vec<CdpVideoItem>,
+    pub cookies: Vec<CdpCookie>,
     pub title: String,
     pub screenshot_png: Option<Vec<u8>>,
     pub page_width: u32,
@@ -129,6 +168,352 @@ pub fn find_chromium_exe(preferred: Option<&str>) -> Option<(&'static str, &'sta
     found.into_iter().next()
 }
 
+/// Upgrade common CDN thumbnail URLs to full original resolution when `drill_down` is active.
+pub(crate) fn upgrade_image_url_fullres(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        let path = parsed.path().to_string();
+
+        // PikPak / Aliyun OSS thumbnail query (`?x-oss-process=image/resize...`)
+        if let Some(q) = parsed.query() {
+            if q.contains("x-oss-process=") {
+                let kept: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| k != "x-oss-process")
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                if kept.is_empty() {
+                    parsed.set_query(None);
+                } else {
+                    parsed.query_pairs_mut().clear().extend_pairs(kept);
+                }
+                return parsed.to_string();
+            }
+        }
+
+        // Twitter / X (`pbs.twimg.com/media/...&name=small` -> `name=orig`)
+        if host.contains("twimg.com") && path.contains("/media/") {
+            let mut pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k != "name")
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            pairs.push(("name".to_string(), "orig".to_string()));
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+            return parsed.to_string();
+        }
+
+        // Google Photos / Blogger (`=w400-h300...` -> `=s0`)
+        if (host.contains("googleusercontent.com") || host.contains("bp.blogspot.com"))
+            && path.contains('=')
+        {
+            if let Some(idx) = path.rfind('=') {
+                let new_path = format!("{}=s0", &path[..idx]);
+                parsed.set_path(&new_path);
+                return parsed.to_string();
+            }
+        }
+
+        // WordPress resized suffix (`image-300x200.jpg` -> `image.jpg`)
+        if let Ok(re) = regex::Regex::new(r"-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp))$") {
+            if re.is_match(&path) {
+                let upgraded = re.replace(&path, "$1").to_string();
+                parsed.set_path(&upgraded);
+                return parsed.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Format matching session cookies into an HTTP `Cookie` header value for `target_url`.
+pub(crate) fn format_cookie_header(cookies: &[CdpCookie], target_url: &str) -> Option<String> {
+    if cookies.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(target_url).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    let req_path = parsed.path();
+    let is_https = parsed.scheme() == "https";
+
+    let mut pairs: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for c in cookies {
+        if c.secure && !is_https {
+            continue;
+        }
+        let dom = c.domain.trim_start_matches('.').to_lowercase();
+        let host_ok = host == dom || host.ends_with(&format!(".{}", dom));
+        if !host_ok {
+            continue;
+        }
+        if !c.path.is_empty() && !req_path.starts_with(&c.path) {
+            continue;
+        }
+        if seen.insert(c.name.clone()) {
+            pairs.push(format!("{}={}", c.name, c.value));
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+/// Write CDP session cookies in Netscape `cookies.txt` format so `yt-dlp --cookies` can authenticate.
+pub(crate) fn write_netscape_cookies(cookies: &[CdpCookie], dest: &Path) -> std::io::Result<()> {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for c in cookies {
+        let domain = if c.domain.starts_with('.') {
+            c.domain.clone()
+        } else {
+            format!(".{}", c.domain)
+        };
+        let include_sub = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+        let path = if c.path.is_empty() { "/" } else { &c.path };
+        let secure = if c.secure { "TRUE" } else { "FALSE" };
+        let exp = if c.expires > 0.0 {
+            c.expires as i64
+        } else {
+            2_147_483_647
+        };
+        let name = c.name.replace(['\t', '\r', '\n'], "");
+        let value = c.value.replace(['\t', '\r', '\n'], "");
+        if name.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            domain, include_sub, path, secure, exp, name, value
+        ));
+    }
+    fs::write(dest, out)
+}
+
+/// Parse PikPak / SPA cloud-drive JSON responses (`share/detail`, `drive/v1/files`, etc.)
+/// into clean high-res images & playable videos (excluding all UI/marketing junk).
+pub(crate) fn parse_media_api_json(
+    api_url: &str,
+    body_text: &str,
+) -> (Vec<CdpImageItem>, Vec<CdpVideoItem>) {
+    let mut images = Vec::new();
+    let mut videos = Vec::new();
+    let Ok(val) = serde_json::from_str::<Value>(body_text) else {
+        return (images, videos);
+    };
+
+    let mut file_nodes: Vec<&Value> = Vec::new();
+    // PikPak share/detail & drive/v1/files layouts
+    if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+        file_nodes.extend(arr.iter());
+    }
+    if let Some(arr) = val
+        .get("data")
+        .and_then(|d| d.get("files"))
+        .and_then(|v| v.as_array())
+    {
+        file_nodes.extend(arr.iter());
+    }
+    if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+        file_nodes.extend(arr.iter());
+    }
+    // Single file response (`drive/v1/files/<id>`)
+    if file_nodes.is_empty()
+        && (val.get("web_content_link").is_some()
+            || val.get("medias").is_some()
+            || val.get("thumbnail_link").is_some())
+    {
+        file_nodes.push(&val);
+    }
+
+    let is_pikpak = api_url.to_lowercase().contains("mypikpak")
+        || api_url.to_lowercase().contains("pikpak");
+
+    for f in file_nodes {
+        let kind = f["kind"].as_str().unwrap_or("").to_lowercase();
+        if kind.contains("folder") {
+            continue;
+        }
+        let name = f["name"]
+            .as_str()
+            .or_else(|| f["title"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name_lc = name.to_lowercase();
+        let mime = f["mime_type"]
+            .as_str()
+            .or_else(|| f["mimeType"].as_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let web_link = f["web_content_link"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let thumb_link = f["thumbnail_link"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let is_video = mime.starts_with("video/")
+            || [".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts"]
+                .iter()
+                .any(|ext| name_lc.ends_with(ext));
+        let is_image = mime.starts_with("image/")
+            || [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"]
+                .iter()
+                .any(|ext| name_lc.ends_with(ext));
+
+        // Gather media variants from `medias[]` array (PikPak returns transcoded SD/HD & original URLs here)
+        let mut best_hd = String::new();
+        let mut best_hd_h = 0u32;
+        let mut best_sd = String::new();
+        let mut best_sd_h = 0u32;
+        let mut media_w = 0u32;
+        let mut media_h = 0u32;
+        let mut media_dur: Option<f64> = None;
+
+        if let Some(medias) = f.get("medias").and_then(|m| m.as_array()) {
+            for m in medias {
+                let u = m["link"]["url"]
+                    .as_str()
+                    .or_else(|| m["url"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !u.starts_with("http") {
+                    continue;
+                }
+                let mw = m["video"]["width"].as_u64().unwrap_or(0) as u32;
+                let mh = m["video"]["height"].as_u64().unwrap_or(0) as u32;
+                if let Some(d) = m["video"]["duration"].as_f64() {
+                    if d > 0.0 {
+                        media_dur = Some(if d > 10_000.0 { d / 1000.0 } else { d });
+                    }
+                }
+                if mh >= best_hd_h {
+                    best_hd_h = mh;
+                    best_hd = u.to_string();
+                    if mw > media_w {
+                        media_w = mw;
+                    }
+                    if mh > media_h {
+                        media_h = mh;
+                    }
+                }
+                if (mh > 0 && mh <= 720 && mh >= best_sd_h) || (best_sd.is_empty() && !u.contains(".m3u8")) {
+                    best_sd_h = mh;
+                    best_sd = u.to_string();
+                }
+            }
+        }
+
+        if is_video {
+            let vmeta = &f["video_media_metadata"];
+            let vw = vmeta["width"].as_u64().unwrap_or(media_w as u64) as u32;
+            let vh = vmeta["height"].as_u64().unwrap_or(media_h as u64) as u32;
+            let dur = vmeta["duration"]
+                .as_f64()
+                .or_else(|| vmeta["duration"].as_str().and_then(|s| s.parse::<f64>().ok()))
+                .map(|d| if d > 10_000.0 { d / 1000.0 } else { d })
+                .or(media_dur);
+
+            let primary = if !best_sd.is_empty() {
+                best_sd
+            } else if !best_hd.is_empty() {
+                best_hd.clone()
+            } else if web_link.starts_with("http") {
+                web_link.clone()
+            } else {
+                String::new()
+            };
+            let hd = if !best_hd.is_empty() && best_hd != primary {
+                best_hd
+            } else if web_link.starts_with("http") && web_link != primary {
+                web_link
+            } else {
+                String::new()
+            };
+
+            if !primary.is_empty() {
+                videos.push(CdpVideoItem {
+                    url: primary,
+                    hd_url: hd,
+                    title: name,
+                    duration: dur,
+                    thumbnail: thumb_link,
+                    width: vw,
+                    height: vh,
+                });
+            }
+        } else if is_image || (is_pikpak && !thumb_link.is_empty() && !web_link.is_empty()) {
+            let imeta = &f["image_media_metadata"];
+            let iw = imeta["width"].as_u64().unwrap_or(media_w as u64) as u32;
+            let ih = imeta["height"].as_u64().unwrap_or(media_h as u64) as u32;
+            let best_img = if web_link.starts_with("http") {
+                web_link
+            } else if !best_hd.is_empty() {
+                best_hd
+            } else if thumb_link.starts_with("http") {
+                upgrade_image_url_fullres(&thumb_link)
+            } else {
+                String::new()
+            };
+            if !best_img.is_empty() {
+                images.push(CdpImageItem {
+                    url: best_img,
+                    width: iw,
+                    height: ih,
+                    alt: name,
+                });
+            }
+        }
+    }
+
+    (images, videos)
+}
+
+fn is_interesting_api_url(url: &str, mime: &str) -> bool {
+    let u = url.to_lowercase();
+    let m = mime.to_lowercase();
+    if !m.contains("json") && !u.contains("/drive/v1/") {
+        return false;
+    }
+    u.contains("mypikpak")
+        || u.contains("pikpak")
+        || u.contains("/drive/v1/share")
+        || u.contains("/drive/v1/files")
+        || u.contains("share/detail")
+        || u.contains("file/list")
+}
+
+fn is_direct_video_network_url(url: &str, mime: &str) -> bool {
+    let u = url.to_lowercase();
+    let m = mime.to_lowercase();
+    if !u.starts_with("http") {
+        return false;
+    }
+    // Skip DASH/HLS small segments
+    if u.contains(".ts?") || u.ends_with(".ts") || u.contains(".m4s") || u.contains("bytestart=") || u.contains("seg-") {
+        return false;
+    }
+    if m.starts_with("video/") || m.contains("mpegurl") {
+        return true;
+    }
+    let path_only = u.split('?').next().unwrap_or(&u);
+    path_only.ends_with(".mp4")
+        || path_only.ends_with(".webm")
+        || path_only.ends_with(".m4v")
+        || path_only.ends_with(".m3u8")
+}
+
 /// Deep-scan a JS-rendered URL via headless Chromium CDP.
 pub async fn deep_scan_url(
     url: &str,
@@ -136,16 +521,19 @@ pub async fn deep_scan_url(
     preferred_browser: Option<&str>,
     max_images: usize,
     capture_screenshot: bool,
+    drill_down: bool,
 ) -> Result<DeepScanResult, String> {
-    let Some((browser_id, _name, exe)) = find_chromium_exe(preferred_browser) else {
+    let Some((browser_id, browser_name, exe)) = find_chromium_exe(preferred_browser) else {
         return Err("Không tìm thấy Chrome, Edge, Brave hoặc Cốc Cốc để quét sâu JS.".to_string());
     };
 
     let port = pick_free_port();
     let mut temp_profile: Option<PathBuf> = None;
+    let mut using_saved_profile = false;
     let user_data_dir = if use_auth_profile {
         let saved = paths().data_dir.join(format!("lnkscan_profile_{}", browser_id));
         if saved.is_dir() {
+            using_saved_profile = true;
             saved
         } else {
             let tmp = std::env::temp_dir()
@@ -170,6 +558,7 @@ pub async fn deep_scan_url(
             "--no-default-browser-check",
             "--disable-extensions",
             "--mute-audio",
+            "--disable-blink-features=AutomationControlled",
             "--force-device-scale-factor=1",
             "--window-size=1280,1800",
             &format!("--remote-debugging-port={}", port),
@@ -185,7 +574,16 @@ pub async fn deep_scan_url(
     let pid = child.id().unwrap_or(0);
     let _job = create_child_job_for_pid(pid);
 
-    let res = run_cdp_session(port, url, max_images, capture_screenshot).await;
+    let res = run_cdp_session(
+        port,
+        url,
+        max_images,
+        capture_screenshot,
+        drill_down,
+        using_saved_profile,
+        browser_name,
+    )
+    .await;
 
     if pid != 0 {
         kill_pid(pid);
@@ -201,11 +599,55 @@ fn remove_dir_quiet(p: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(p)
 }
 
+struct CdpNetTracker {
+    api_reqs: Vec<(String, String)>,
+    seen_req_ids: HashSet<String>,
+    video_urls: Vec<String>,
+}
+
+impl CdpNetTracker {
+    fn new() -> Self {
+        Self {
+            api_reqs: Vec::new(),
+            seen_req_ids: HashSet::new(),
+            video_urls: Vec::new(),
+        }
+    }
+
+    fn on_event(&mut self, v: &Value) {
+        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "Network.responseReceived" {
+            let params = &v["params"];
+            let req_id = params["requestId"].as_str().unwrap_or("");
+            let resp = &params["response"];
+            let url = resp["url"].as_str().unwrap_or("");
+            let mime = resp["mimeType"].as_str().unwrap_or("");
+            let status = resp["status"].as_u64().unwrap_or(0);
+            if status >= 200 && status < 400 {
+                if !req_id.is_empty()
+                    && is_interesting_api_url(url, mime)
+                    && self.seen_req_ids.insert(req_id.to_string())
+                {
+                    self.api_reqs.push((req_id.to_string(), url.to_string()));
+                }
+                if is_direct_video_network_url(url, mime)
+                    && !self.video_urls.iter().any(|x| x == url)
+                {
+                    self.video_urls.push(url.to_string());
+                }
+            }
+        }
+    }
+}
+
 async fn run_cdp_session(
     port: u16,
     target_url: &str,
     max_images: usize,
     capture_screenshot: bool,
+    drill_down: bool,
+    using_saved_profile: bool,
+    browser_name: &str,
 ) -> Result<DeepScanResult, String> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
@@ -229,7 +671,14 @@ async fn run_cdp_session(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     if ws_url.is_empty() {
-        return Err("Trình duyệt headless không phản hồi cổng CDP (hãy đóng cửa sổ đăng nhập cùng trình duyệt nếu đang mở).".to_string());
+        return Err(if using_saved_profile {
+            format!(
+                "Hồ sơ phiên đăng nhập {} đang bị khóa — hãy đóng hẳn cửa sổ {} đăng nhập (kể cả icon chạy ngầm dưới khay) rồi quét lại.",
+                browser_name, browser_name
+            )
+        } else {
+            "Trình duyệt headless không phản hồi cổng CDP.".to_string()
+        });
     }
 
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
@@ -237,50 +686,65 @@ async fn run_cdp_session(
         .map_err(|e| format!("Lỗi kết nối WebSocket CDP: {}", e))?;
 
     let mut seq = 0u64;
-    let mut call_cdp = |method: &str, params: Value| {
-        seq += 1;
-        let id = seq;
-        let msg = json!({ "id": id, "method": method, "params": params }).to_string();
-        (id, msg)
-    };
+    let mut tracker = CdpNetTracker::new();
 
-    async fn send_and_wait<S>(
-        ws: &mut S,
-        id: u64,
-        msg: String,
-        timeout_sec: u64,
-    ) -> Result<Value, String>
-    where
-        S: futures_util::Sink<WsMsg, Error = tokio_tungstenite::tungstenite::Error>
-            + futures_util::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>>
-            + Unpin,
-    {
-        ws.send(WsMsg::Text(msg.into()))
-            .await
-            .map_err(|e| format!("CDP send error: {}", e))?;
-        let end = Instant::now() + Duration::from_secs(timeout_sec);
-        while Instant::now() < end {
-            match tokio::time::timeout(Duration::from_secs(timeout_sec), ws.next()).await {
-                Ok(Some(Ok(WsMsg::Text(txt)))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
-                        if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                            return Ok(v);
+    macro_rules! cdp_call {
+        ($method:expr, $params:expr, $timeout:expr) => {{
+            seq += 1;
+            let call_id = seq;
+            let payload = json!({ "id": call_id, "method": $method, "params": $params }).to_string();
+            ws.send(WsMsg::Text(payload.into()))
+                .await
+                .map_err(|e| format!("CDP send error: {}", e))?;
+            let end = Instant::now() + Duration::from_secs($timeout);
+            let mut found_val: Result<Value, String> = Err("CDP timeout".to_string());
+            while Instant::now() < end {
+                let rem = end.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                            if v.get("id").and_then(|x| x.as_u64()) == Some(call_id) {
+                                found_val = Ok(v);
+                                break;
+                            } else {
+                                tracker.on_event(&v);
+                            }
                         }
                     }
+                    Ok(Some(Ok(_))) => continue,
+                    _ => break,
                 }
-                Ok(Some(Ok(_))) => continue,
-                _ => break,
             }
-        }
-        Err("CDP timeout".to_string())
+            found_val
+        }};
     }
 
-    let (id, m) = call_cdp("Page.enable", json!({}));
-    let _ = send_and_wait(&mut ws, id, m, 5).await;
-    let (id, m) = call_cdp("Runtime.enable", json!({}));
-    let _ = send_and_wait(&mut ws, id, m, 5).await;
-    // Lock viewport to exact 1280px width with 1:1 DPI scale so screenshot & DOM coords match perfectly
-    let (id, m) = call_cdp(
+    macro_rules! pump_events {
+        ($ms:expr) => {{
+            let end = Instant::now() + Duration::from_millis($ms);
+            while Instant::now() < end {
+                let rem = end.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                            tracker.on_event(&v);
+                        }
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    _ => break,
+                }
+            }
+        }};
+    }
+
+    let _ = cdp_call!("Page.enable", json!({}), 5);
+    let _ = cdp_call!("Runtime.enable", json!({}), 5);
+    let _ = cdp_call!(
+        "Network.enable",
+        json!({ "maxTotalBufferSize": 16_777_216, "maxResourceBufferSize": 4_194_304 }),
+        5
+    );
+    let _ = cdp_call!(
         "Emulation.setDeviceMetricsOverride",
         json!({
             "width": 1280,
@@ -288,30 +752,48 @@ async fn run_cdp_session(
             "deviceScaleFactor": 1,
             "mobile": false
         }),
+        5
     );
-    let _ = send_and_wait(&mut ws, id, m, 5).await;
 
-    let (id, m) = call_cdp("Page.navigate", json!({ "url": target_url }));
-    send_and_wait(&mut ws, id, m, 20).await?;
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    cdp_call!("Page.navigate", json!({ "url": target_url }), 20)?;
+    // Pump network events while SPA (PikPak / Facebook / Webnovel) boots and fetches API JSON
+    pump_events!(3200);
 
-    // Auto-scroll loop to trigger SPA lazy-loading (PikPak, Facebook, webtoons, news)
+    // Dual auto-scroll: scrolls BOTH `window` AND the largest scrollable inner container
+    // (critical for PikPak, Google Drive, Notion, and virtualized galleries)
+    let scroll_js = r#"(() => {
+        let maxEl = null;
+        let maxDiff = 60;
+        for (const el of document.querySelectorAll('div, main, section')) {
+            const st = getComputedStyle(el);
+            if (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') {
+                const diff = el.scrollHeight - el.clientHeight;
+                if (diff > maxDiff && el.clientHeight >= 220) {
+                    maxDiff = diff;
+                    maxEl = el;
+                }
+            }
+        }
+        window.scrollBy(0, window.innerHeight * 1.25);
+        if (maxEl) {
+            maxEl.scrollTop += Math.max(600, maxEl.clientHeight * 0.9);
+            return maxEl.scrollHeight + (document.body ? document.body.scrollHeight : 0);
+        }
+        return document.body ? document.body.scrollHeight : 0;
+    })()"#;
+
     let mut last_height = 0i64;
     let mut stable_ticks = 0u8;
-    for _ in 0..10 {
-        let (id, m) = call_cdp(
+    for _ in 0..12 {
+        let h = cdp_call!(
             "Runtime.evaluate",
-            json!({
-                "expression": "(() => { window.scrollBy(0, window.innerHeight * 1.4); return document.body ? document.body.scrollHeight : 0; })()",
-                "returnByValue": true
-            }),
-        );
-        let h = send_and_wait(&mut ws, id, m, 8)
-            .await
-            .ok()
-            .and_then(|v| v["result"]["result"]["value"].as_i64())
-            .unwrap_or(0);
-        tokio::time::sleep(Duration::from_millis(450)).await;
+            json!({ "expression": scroll_js, "returnByValue": true }),
+            8
+        )
+        .ok()
+        .and_then(|v| v["result"]["result"]["value"].as_i64())
+        .unwrap_or(0);
+        pump_events!(550);
         if h > 0 && h == last_height {
             stable_ticks += 1;
             if stable_ticks >= 2 {
@@ -324,17 +806,49 @@ async fn run_cdp_session(
     }
 
     if capture_screenshot {
-        let (id, m) = call_cdp(
+        let _ = cdp_call!(
             "Runtime.evaluate",
             json!({ "expression": "window.scrollTo(0, 0);", "returnByValue": true }),
+            5
         );
-        let _ = send_and_wait(&mut ws, id, m, 5).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        pump_events!(250);
     }
 
-    // Harvest rendered DOM + clean high-res images + granular semantic/div blocks for Visual Picker
+    // Read captured PikPak / cloud-drive API JSON response bodies
+    let mut api_images: Vec<CdpImageItem> = Vec::new();
+    let mut api_videos: Vec<CdpVideoItem> = Vec::new();
+    let reqs_snapshot = tracker.api_reqs.clone();
+    for (req_id, api_url) in reqs_snapshot.into_iter().take(24) {
+        if let Ok(body_resp) = cdp_call!(
+            "Network.getResponseBody",
+            json!({ "requestId": req_id }),
+            5
+        ) {
+            let result = &body_resp["result"];
+            if let Some(body_str) = result["body"].as_str() {
+                let decoded = if result["base64Encoded"].as_bool().unwrap_or(false) {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(body_str)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default()
+                } else {
+                    body_str.to_string()
+                };
+                if !decoded.is_empty() {
+                    let (imgs, vids) = parse_media_api_json(&api_url, &decoded);
+                    api_images.extend(imgs);
+                    api_videos.extend(vids);
+                }
+            }
+        }
+    }
+
+    // Harvest rendered DOM + clean high-res images + `<video>` tags + GRANULAR line/paragraph blocks
     let harvest_js = format!(
         r#"(() => {{
+            const DRILL = {drill_flag};
             const isJunkImg = (u) => {{
                 const lc = String(u || '').toLowerCase();
                 return !lc.startsWith('http')
@@ -365,10 +879,22 @@ async fn run_cdp_session(
                 const nw = img.naturalWidth || img.width || 0;
                 const nh = img.naturalHeight || img.height || 0;
                 const alt = img.getAttribute('alt') || '';
-                let bestUrl = img.getAttribute('data-original')
-                    || img.getAttribute('data-full-src')
-                    || img.getAttribute('data-lazy-src')
-                    || img.getAttribute('data-src');
+                let bestUrl = null;
+                if (DRILL) {{
+                    const parentA = img.closest('a[href]');
+                    if (parentA) {{
+                        const href = parentA.getAttribute('href') || '';
+                        if (/\.(jpe?g|png|webp|avif)(\?|$)/i.test(href)) {{
+                            bestUrl = href;
+                        }}
+                    }}
+                }}
+                if (!bestUrl) {{
+                    bestUrl = img.getAttribute('data-original')
+                        || img.getAttribute('data-full-src')
+                        || img.getAttribute('data-lazy-src')
+                        || img.getAttribute('data-src');
+                }}
                 const ss = img.getAttribute('srcset');
                 if (!bestUrl && ss) {{
                     const parts = ss.split(',').map(x => x.trim().split(/\s+/)).filter(p => p[0]);
@@ -388,7 +914,30 @@ async fn run_cdp_session(
                 if (m) addImg(m[1], Math.round(r.width), Math.round(r.height), '');
             }}
 
-            const maxShotH = 6000;
+            const domVideos = [];
+            for (const vid of document.querySelectorAll('video')) {{
+                const srcs = [];
+                if (vid.currentSrc && vid.currentSrc.startsWith('http')) srcs.push(vid.currentSrc);
+                if (vid.src && vid.src.startsWith('http')) srcs.push(vid.src);
+                for (const s of vid.querySelectorAll('source[src]')) {{
+                    if (s.src && s.src.startsWith('http')) srcs.push(s.src);
+                }}
+                for (const u of srcs) {{
+                    if (!domVideos.some(v => v.url === u)) {{
+                        domVideos.push({{
+                            url: u,
+                            hd_url: '',
+                            title: document.title || '',
+                            duration: Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null,
+                            thumbnail: vid.poster || '',
+                            width: vid.videoWidth || 0,
+                            height: vid.videoHeight || 0
+                        }});
+                    }}
+                }}
+            }}
+
+            const maxShotH = 7200;
             const pageW = 1280;
             const pageH = Math.min(maxShotH, Math.max(document.body ? document.body.scrollHeight : 1800, 900));
 
@@ -413,9 +962,59 @@ async fn run_cdp_session(
                 }};
                 const sy = window.scrollY || 0;
                 const seenKeys = new Set();
-                const candidates = document.querySelectorAll('h1,h2,h3,h4,p,blockquote,pre,li,figure,div,section,article');
                 let bid = 0;
+
+                const pushBlock = (x, top, w, h, tag, selector, fullTxt) => {{
+                    if (blocks.length >= 420) return;
+                    if (w < 40 || h < 12 || top >= pageH || top + h <= 0) return;
+                    const oneLine = fullTxt.replace(/\s+/g, ' ').trim();
+                    if (oneLine.length < 6) return;
+                    const key = Math.round(x/6) + ':' + Math.round(top/6) + ':' + Math.round(w/6) + ':' + Math.round(h/6);
+                    if (seenKeys.has(key)) return;
+                    seenKeys.add(key);
+                    const wc = oneLine.split(/\s+/).filter(Boolean).length;
+                    blocks.push({{
+                        id: ++bid,
+                        x: Math.max(0, Math.min(pageW - 4, x)),
+                        y: Math.max(0, Math.min(pageH - 4, top)),
+                        w: Math.max(12, Math.min(pageW - Math.max(0, x), w)),
+                        h: Math.max(12, Math.min(pageH - Math.max(0, top), h)),
+                        tag,
+                        selector,
+                        text: oneLine.slice(0, 120),
+                        full_text: fullTxt.slice(0, 12000),
+                        word_count: wc
+                    }});
+                }};
+
+                // Split any `<br>`-separated or multi-text-node container (like `#vungdoc > div` on webnovels)
+                // into granular per-paragraph/per-line VisualBlocks using Range.getBoundingClientRect()!
+                const splitElementTextLines = (el, sel) => {{
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    const range = document.createRange();
+                    let added = 0;
+                    let node;
+                    while ((node = walker.nextNode())) {{
+                        if (blocks.length >= 420) break;
+                        const pEl = node.parentElement;
+                        if (!pEl || pEl.closest('script,style,noscript,svg,button')) continue;
+                        const raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+                        if (raw.length < 6) continue;
+                        try {{
+                            range.selectNodeContents(node);
+                            const r = range.getBoundingClientRect();
+                            if (r.width >= 30 && r.height >= 12) {{
+                                pushBlock(r.left, r.top + sy, r.width, r.height, 'p', sel, raw);
+                                added++;
+                            }}
+                        }} catch {{}}
+                    }}
+                    return added;
+                }};
+
+                const candidates = document.querySelectorAll('h1,h2,h3,h4,p,blockquote,pre,li,figure,div,section,article');
                 for (const el of candidates) {{
+                    if (blocks.length >= 420) break;
                     const tag = el.tagName.toLowerCase();
                     if (el.closest('script,style,noscript,svg')) continue;
                     const st = getComputedStyle(el);
@@ -423,65 +1022,80 @@ async fn run_cdp_session(
                     const r = el.getBoundingClientRect();
                     const top = r.top + sy;
                     if (r.width < 60 || r.height < 14 || top >= pageH || top + r.height <= 0) continue;
-                    // For generic containers (div/section/article), only pick if they hold direct text or no granular text-child blocks
+
+                    const hasBlockChildren = !!el.querySelector('p,h1,h2,h3,h4,blockquote,pre,li');
+                    const hasBrChildren = el.querySelectorAll('br').length >= 1;
+
                     if (tag === 'div' || tag === 'section' || tag === 'article') {{
-                        const hasBlockChildren = el.querySelector('p,h1,h2,h3,h4,blockquote,pre,li');
                         const directTxt = Array.from(el.childNodes)
                             .filter(n => n.nodeType === 3)
                             .map(n => n.textContent || '')
                             .join(' ')
                             .replace(/\s+/g, ' ')
                             .trim();
-                        if (hasBlockChildren && directTxt.length < 24) continue;
+                        if (hasBlockChildren && directTxt.length < 20) continue;
+                        // If this container holds `<br>`-separated lines (typical Vietnamese webnovel chapter!),
+                        // split it into individual granular paragraph blocks instead of 1 giant block!
+                        if (!hasBlockChildren && (hasBrChildren || r.height > 220)) {{
+                            const added = splitElementTextLines(el, cssPath(el));
+                            if (added > 0) continue;
+                        }}
                         if (!hasBlockChildren && r.height > 1800 && directTxt.length < 24) continue;
+                    }} else if (tag === 'p' && hasBrChildren && r.height > 200) {{
+                        const added = splitElementTextLines(el, cssPath(el));
+                        if (added > 0) continue;
                     }}
+
                     const fullTxt = (el.innerText || '').trim().replace(/\n{{3,}}/g, '\n\n');
-                    const oneLine = fullTxt.replace(/\s+/g, ' ');
-                    if (oneLine.length < 8) continue;
-                    const key = Math.round(r.left/8) + ':' + Math.round(top/8) + ':' + Math.round(r.width/8) + ':' + Math.round(r.height/8);
-                    if (seenKeys.has(key)) continue;
-                    seenKeys.add(key);
-                    const wc = oneLine.split(/\s+/).filter(Boolean).length;
-                    blocks.push({{
-                        id: ++bid,
-                        x: Math.max(0, Math.min(pageW - 4, r.left)),
-                        y: Math.max(0, Math.min(pageH - 4, top)),
-                        w: Math.max(12, Math.min(pageW - Math.max(0, r.left), r.width)),
-                        h: Math.max(12, Math.min(pageH - Math.max(0, top), r.height)),
-                        tag,
-                        selector: cssPath(el),
-                        text: oneLine.slice(0, 120),
-                        full_text: fullTxt.slice(0, 12000),
-                        word_count: wc
-                    }});
-                    if (blocks.length >= 280) break;
+                    pushBlock(r.left, top, r.width, r.height, tag, cssPath(el), fullTxt);
                 }}
-                blocks.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+
+                // Drop giant wrapper blocks that completely enclose >= 2 finer inner blocks
+                const filtered = blocks.filter((outer) => {{
+                    const oArea = outer.w * outer.h;
+                    let enclosed = 0;
+                    for (const inner of blocks) {{
+                        if (inner.id === outer.id) continue;
+                        if (inner.w * inner.h >= oArea * 0.92) continue;
+                        if (inner.x >= outer.x - 6 && inner.y >= outer.y - 6
+                            && (inner.x + inner.w) <= (outer.x + outer.w + 6)
+                            && (inner.y + inner.h) <= (outer.y + outer.h + 6)) {{
+                            enclosed++;
+                            if (enclosed >= 2) return false;
+                        }}
+                    }}
+                    return true;
+                }});
+                blocks.length = 0;
+                filtered.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+                filtered.forEach((b, i) => {{ b.id = i + 1; blocks.push(b); }});
             }}
             return {{
                 title: document.title || '',
                 html: document.documentElement ? document.documentElement.outerHTML : '',
                 images: Array.from(imgMap.values()).slice(0, {max_img}),
+                videos: domVideos,
                 pageWidth: pageW,
                 pageHeight: pageH,
                 blocks
             }};
         }})()"#,
+        drill_flag = if drill_down { "true" } else { "false" },
         want_blocks = if capture_screenshot { "true" } else { "false" },
         max_img = max_images
     );
 
-    let (id, m) = call_cdp(
+    let eval_resp = cdp_call!(
         "Runtime.evaluate",
         json!({ "expression": harvest_js, "returnByValue": true }),
-    );
-    let eval_resp = send_and_wait(&mut ws, id, m, 15).await?;
+        15
+    )?;
     let val = &eval_resp["result"]["result"]["value"];
     let title = val["title"].as_str().unwrap_or("").to_string();
     let html = val["html"].as_str().unwrap_or("").to_string();
     let page_width = val["pageWidth"].as_u64().unwrap_or(1280) as u32;
     let page_height = val["pageHeight"].as_u64().unwrap_or(1800) as u32;
-    let extra_images: Vec<CdpImageItem> = val["images"]
+    let mut extra_images: Vec<CdpImageItem> = val["images"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -489,6 +1103,36 @@ async fn run_cdp_session(
                 .collect()
         })
         .unwrap_or_default();
+    if drill_down {
+        for im in &mut extra_images {
+            im.url = upgrade_image_url_fullres(&im.url);
+        }
+    }
+
+    let mut videos = api_videos;
+    if let Some(arr) = val["videos"].as_array() {
+        for x in arr {
+            if let Ok(dv) = serde_json::from_value::<CdpVideoItem>(x.clone()) {
+                if !videos.iter().any(|v| v.url == dv.url) {
+                    videos.push(dv);
+                }
+            }
+        }
+    }
+    for net_v in tracker.video_urls.clone() {
+        if !videos.iter().any(|v| v.url == net_v || v.hd_url == net_v) {
+            videos.push(CdpVideoItem {
+                url: net_v,
+                hd_url: String::new(),
+                title: title.clone(),
+                duration: None,
+                thumbnail: String::new(),
+                width: 0,
+                height: 0,
+            });
+        }
+    }
+
     let blocks: Vec<VisualBlock> = val["blocks"]
         .as_array()
         .map(|arr| {
@@ -498,9 +1142,33 @@ async fn run_cdp_session(
         })
         .unwrap_or_default();
 
+    // Export session cookies for authenticated media proxy & yt-dlp
+    let mut cookies: Vec<CdpCookie> = Vec::new();
+    if let Ok(ck_resp) = cdp_call!("Network.getAllCookies", json!({}), 5) {
+        if let Some(arr) = ck_resp["result"]["cookies"].as_array() {
+            for c in arr {
+                let name = c["name"].as_str().unwrap_or("").to_string();
+                let value = c["value"].as_str().unwrap_or("").to_string();
+                let domain = c["domain"].as_str().unwrap_or("").to_string();
+                let path = c["path"].as_str().unwrap_or("/").to_string();
+                if !name.is_empty() && !domain.is_empty() {
+                    cookies.push(CdpCookie {
+                        name,
+                        value,
+                        domain,
+                        path,
+                        secure: c["secure"].as_bool().unwrap_or(false),
+                        http_only: c["httpOnly"].as_bool().unwrap_or(false),
+                        expires: c["expires"].as_f64().unwrap_or(0.0),
+                    });
+                }
+            }
+        }
+    }
+
     let mut screenshot_png = None;
     if capture_screenshot {
-        let (id, m) = call_cdp(
+        if let Ok(sc) = cdp_call!(
             "Page.captureScreenshot",
             json!({
                 "format": "png",
@@ -514,8 +1182,8 @@ async fn run_cdp_session(
                     "scale": 1
                 }
             }),
-        );
-        if let Ok(sc) = send_and_wait(&mut ws, id, m, 18).await {
+            18
+        ) {
             if let Some(b64) = sc["result"]["data"].as_str() {
                 use base64::Engine;
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -528,6 +1196,9 @@ async fn run_cdp_session(
     Ok(DeepScanResult {
         html,
         extra_images,
+        api_images,
+        videos,
+        cookies,
         title,
         screenshot_png,
         page_width,

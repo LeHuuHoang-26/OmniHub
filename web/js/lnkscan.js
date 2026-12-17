@@ -551,6 +551,12 @@ export function initLnkScan(_ctx) {
     return inside;
   }
 
+  function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+    const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) => (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+    return ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+      ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy);
+  }
+
   function blockHitsPolygon(b, poly) {
     if (!poly || poly.length < 3) return false;
     const pw = Math.max(1, picker.pageWidth);
@@ -561,20 +567,34 @@ export function initLnkScan(_ctx) {
     const y1 = (b.y + b.h) / ph;
     const cx = (x0 + x1) * 0.5;
     const cy = (y0 + y1) * 0.5;
-    // Check center & 4 inset corners
+    // 1. Center or any of 4 corners inside polygon
     const pts = [
       [cx, cy],
-      [x0 + (x1 - x0) * 0.15, y0 + (y1 - y0) * 0.15],
-      [x1 - (x1 - x0) * 0.15, y0 + (y1 - y0) * 0.15],
-      [x0 + (x1 - x0) * 0.15, y1 - (y1 - y0) * 0.15],
-      [x1 - (x1 - x0) * 0.15, y1 - (y1 - y0) * 0.15],
+      [x0, y0],
+      [x1, y0],
+      [x0, y1],
+      [x1, y1],
     ];
     for (const [px, py] of pts) {
       if (pointInPolygonNorm(px, py, poly)) return true;
     }
-    // Also check if any polygon vertex lies inside the block's bbox (for tall blocks)
+    // 2. Any polygon vertex inside block bbox
     for (const [vx, vy] of poly) {
       if (vx >= x0 && vx <= x1 && vy >= y0 && vy <= y1) return true;
+    }
+    // 3. Any polygon edge intersects any of the 4 block bbox edges (handles thin/curved/partial lasso!)
+    const edges = [
+      [x0, y0, x1, y0],
+      [x1, y0, x1, y1],
+      [x1, y1, x0, y1],
+      [x0, y1, x0, y0],
+    ];
+    for (let i = 0; i < poly.length; i++) {
+      const [ax, ay] = poly[i];
+      const [bx, by] = poly[(i + 1) % poly.length];
+      for (const [ex0, ey0, ex1, ey1] of edges) {
+        if (segmentsIntersect(ax, ay, bx, by, ex0, ey0, ex1, ey1)) return true;
+      }
     }
     return false;
   }
@@ -645,23 +665,37 @@ export function initLnkScan(_ctx) {
   function updatePickerStatsOnly() {
     const stats = $("#lnkPickerStats");
     const applyBtn = $("#lnkPickerApplyBtn");
+    const prevEl = $("#lnkPickerPreview");
     let words = 0;
+    const chosen = [];
     for (const b of picker.blocks) {
       if (picker.selectedBlockIds.has(b.id)) {
+        chosen.push(b);
         words += Number(b.word_count || 0) || String(b.text || "").trim().split(/\s+/).filter(Boolean).length;
       }
     }
-    const count = picker.selectedBlockIds.size;
+    const count = chosen.length;
     const ready = count > 0 || Boolean(picker.startSelector) || Boolean(picker.cropBox) || picker.polygon.length >= 3;
     if (stats) {
       if (count > 0) {
-        stats.textContent = `Đã chọn ${count} khối (~${words} từ)`;
+        stats.textContent = `Đã chọn ${count} đoạn (~${words} từ)`;
       } else if (ready) {
         stats.textContent = "Đã khoanh vùng tùy chọn";
       } else {
         stats.textContent = "Chưa chọn vùng";
       }
       stats.classList.toggle("ok", ready);
+    }
+    if (prevEl) {
+      if (count > 0) {
+        const first = String(chosen[0].text || "").trim().slice(0, 68);
+        const last = String(chosen[chosen.length - 1].text || "").trim().slice(0, 68);
+        prevEl.textContent = count === 1 ? `Nội dung chọn: "${first}"` : `Từ: "${first}"  →  Đến: "${last}"`;
+        prevEl.classList.remove("hidden");
+      } else {
+        prevEl.textContent = "";
+        prevEl.classList.add("hidden");
+      }
     }
     if (applyBtn) applyBtn.disabled = !ready;
   }
@@ -885,6 +919,17 @@ export function initLnkScan(_ctx) {
           selectors.push(b.selector);
         }
       }
+      let effCropBox = picker.cropBox;
+      if (!effCropBox && picker.mode === "lasso" && picker.polygon.length >= 3) {
+        let l = 1, t = 1, r = 0, b = 0;
+        for (const [px, py] of picker.polygon) {
+          l = Math.min(l, px);
+          t = Math.min(t, py);
+          r = Math.max(r, px);
+          b = Math.max(b, py);
+        }
+        effCropBox = { left: l, top: t, right: r, bottom: b };
+      }
       const res = await reqJson("/api/lnkscan/apply-region", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -894,7 +939,7 @@ export function initLnkScan(_ctx) {
           selectors,
           start_selector: picker.mode === "range" ? picker.startSelector : "",
           end_selector: picker.mode === "range" ? picker.endSelector : "",
-          crop_box: picker.cropBox,
+          crop_box: effCropBox,
           polygon: picker.mode === "lasso" ? picker.polygon : [],
           page_width: picker.pageWidth,
           page_height: picker.pageHeight,

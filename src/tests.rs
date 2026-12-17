@@ -164,4 +164,34 @@ mod tests {
         assert_eq!(sanitize_windows_name("CON", "fb"), "_CON");
         assert_eq!(sanitize_windows_name("a:b*c?d.mp4", "fb"), "a_b_c_d.mp4");
     }
+
+    #[test]
+    fn test_06_bot_pyinstaller_stub_guard() {
+        use crate::server::bots::{build_bot_command, BotEntry};
+        let stub_dir = std::env::temp_dir()
+            .join("omnihub_test_bot")
+            .join("build")
+            .join("pyinstaller")
+            .join("demo");
+        let _ = std::fs::create_dir_all(&stub_dir);
+        let stub_exe = stub_dir.join("Demo.exe");
+        std::fs::write(&stub_exe, b"stub").unwrap();
+        let entry = BotEntry {
+            id: "b1".into(),
+            name: "Demo".into(),
+            path: stub_exe.to_string_lossy().to_string(),
+            args: String::new(),
+            cwd: String::new(),
+            auto_start: false,
+        };
+        let res = build_bot_command(&entry);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("omnihub_test_bot"));
+        assert!(res.is_err(), "Should reject build\\pyinstaller\\*.exe stubs");
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("build\\pyinstaller") && err.contains("_internal"),
+            "Error should explain missing _internal: {}",
+            err
+        );
+    }
 }

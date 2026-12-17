@@ -1,6 +1,7 @@
 //! Native Rust LnkScan module (/api/lnkscan/*):
-//! HTML/Article/Markdown/Image/Video scanner, high-res image upgrader, live resolution/format
-//! transcoder (`image` crate), Chromium auth profile manager, and async export queue.
+//! HTML/Article/Markdown/Image/Video scanner aligned 100% with `web/js/lnkscan.js`,
+//! high-res image proxy with Referer & live resolution/format transcoder (`image` crate),
+//! Chromium auth profile manager, visual region picker, and async export queue.
 
 pub mod cdp;
 
@@ -76,9 +77,14 @@ pub struct LnkArticleData {
     pub author: String,
     pub site_name: String,
     pub word_count: usize,
+    pub char_count: usize,
+    pub excerpt: String,
     pub markdown: String,
     pub next_chapter_url: String,
     pub is_article: bool,
+    pub is_webnovel: bool,
+    pub is_transcript: bool,
+    pub region_applied: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -86,12 +92,20 @@ pub struct ScannedEntry {
     pub token: String,
     pub url: String,
     pub host: String,
+    pub source_kind: String,
     pub title: String,
+    pub description: String,
     pub kind: String,
     pub thumb_url: String,
     pub photos: Vec<LnkPhotoItem>,
     pub videos: Vec<String>,
+    pub direct_video_url: String,
+    pub duration: Option<f64>,
     pub article: Option<LnkArticleData>,
+    pub raw_html: String,
+    pub deep_scanned: bool,
+    pub used_auth_profile: bool,
+    pub domain_rule_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,8 +114,11 @@ pub struct LnkTask {
     pub target: String,
     pub title: String,
     pub url: String,
+    /// queued | running | completed | failed
     pub status: String,
     pub progress: f64,
+    pub detail: String,
+    pub output_path: String,
     pub output_paths: Vec<String>,
     pub error: String,
 }
@@ -112,6 +129,8 @@ pub struct LnkScanState {
     http: reqwest::Client,
     tokens: Mutex<HashMap<String, ScannedEntry>>,
     media_cache: Mutex<HashMap<String, (Vec<u8>, String)>>,
+    page_shots: Mutex<HashMap<String, Vec<u8>>>,
+    auth_children: Mutex<HashMap<String, std::process::Child>>,
     tasks: Arc<Mutex<Vec<LnkTask>>>,
 }
 
@@ -129,6 +148,8 @@ impl LnkScanState {
             http,
             tokens: Mutex::new(HashMap::new()),
             media_cache: Mutex::new(HashMap::new()),
+            page_shots: Mutex::new(HashMap::new()),
+            auth_children: Mutex::new(HashMap::new()),
             tasks: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -147,6 +168,7 @@ impl LnkScanState {
 
     pub fn clear_media_cache(&self) {
         self.media_cache.lock().unwrap().clear();
+        self.page_shots.lock().unwrap().clear();
     }
 
     pub fn active_job_count(&self) -> usize {
@@ -156,6 +178,27 @@ impl LnkScanState {
             .iter()
             .filter(|t| t.status == "running" || t.status == "queued")
             .count()
+    }
+
+    fn load_domain_rules(&self) -> HashMap<String, Value> {
+        fs::read_to_string(&self.rules_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn is_auth_browser_open(&self, browser_id: &str) -> bool {
+        let mut map = self.auth_children.lock().unwrap();
+        if let Some(ch) = map.get_mut(browser_id) {
+            match ch.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    map.remove(browser_id);
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     pub async fn scan_text(
@@ -169,7 +212,10 @@ impl LnkScanState {
         let mut urls: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         for m in url_re.find_iter(text) {
-            let u = m.as_str().trim_end_matches(|c| matches!(c, ')' | ']' | ',' | '.')).to_string();
+            let u = m
+                .as_str()
+                .trim_end_matches(|c| matches!(c, ')' | ']' | ',' | '.'))
+                .to_string();
             if seen.insert(u.clone()) {
                 urls.push(u);
                 if urls.len() >= 15 {
@@ -193,10 +239,26 @@ impl LnkScanState {
             {
                 Ok(item_json) => items.push(item_json),
                 Err(err) => {
+                    let host = Url::parse(&url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_lowercase))
+                        .unwrap_or_default();
                     items.push(json!({
-                        "url": url,
                         "ok": false,
+                        "token": "",
+                        "url": url,
+                        "host": host,
+                        "source_kind": detect_source_kind(&host, &url),
+                        "title": url,
+                        "description": "",
                         "error": err,
+                        "available_types": [],
+                        "has_video": false,
+                        "has_article": false,
+                        "thumb_proxy_url": "",
+                        "photo_proxy_urls": [],
+                        "photo_thumb_proxy_urls": [],
+                        "photo_names": [],
                         "photos": [],
                         "videos": [],
                     }));
@@ -217,8 +279,76 @@ impl LnkScanState {
         let parsed = Url::parse(raw_url).map_err(|e| format!("URL không hợp lệ: {}", e))?;
         let host = parsed.host_str().unwrap_or("").to_lowercase();
         let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let source_kind = detect_source_kind(&host, raw_url);
+        let rules = self.load_domain_rules();
+        let domain_rule = rules.get(&host).cloned();
+
+        // Fast oEmbed metadata helper for YouTube links when not deep-scanning
+        if !deep_scan && source_kind == "YouTube" {
+            let mut title = raw_url.to_string();
+            let mut thumb = String::new();
+            let mut author = String::new();
+            let oembed_url = format!(
+                "https://www.youtube.com/oembed?url={}&format=json",
+                urlencoding_simple(raw_url)
+            );
+            if let Ok(r) = self.http.get(&oembed_url).send().await {
+                if let Ok(v) = r.json::<Value>().await {
+                    if let Some(t) = v["title"].as_str() {
+                        title = t.to_string();
+                    }
+                    if let Some(th) = v["thumbnail_url"].as_str() {
+                        thumb = th.to_string();
+                    }
+                    if let Some(a) = v["author_name"].as_str() {
+                        author = a.to_string();
+                    }
+                }
+            }
+            let photos = if !thumb.is_empty() {
+                vec![LnkPhotoItem {
+                    index: 0,
+                    url: thumb.clone(),
+                    alt: title.clone(),
+                    preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb", token),
+                    full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=full", token),
+                }]
+            } else {
+                Vec::new()
+            };
+            let entry = ScannedEntry {
+                token: token.clone(),
+                url: raw_url.to_string(),
+                host: host.clone(),
+                source_kind,
+                title,
+                description: if author.is_empty() {
+                    "Video YouTube — hỗ trợ tải trực tiếp bằng yt-dlp".to_string()
+                } else {
+                    format!("Kênh: {}", author)
+                },
+                kind: "video".to_string(),
+                thumb_url: thumb,
+                photos,
+                videos: vec![raw_url.to_string()],
+                direct_video_url: String::new(),
+                duration: None,
+                article: None,
+                raw_html: String::new(),
+                deep_scanned: false,
+                used_auth_profile: false,
+                domain_rule_active: false,
+            };
+            let res = serialize_scanned(&entry);
+            self.tokens.lock().unwrap().insert(token, entry);
+            return Ok(res);
+        }
 
         if deep_scan {
+            let has_saved_prof = use_auth_profile
+                && cdp::find_chromium_exe(Some(preferred_browser))
+                    .map(|(bid, _, _)| paths().data_dir.join(format!("lnkscan_profile_{}", bid)).is_dir())
+                    .unwrap_or(false);
             let deep = cdp::deep_scan_url(
                 raw_url,
                 use_auth_profile,
@@ -227,7 +357,16 @@ impl LnkScanState {
                 false,
             )
             .await?;
-            let (mut entry, _) = extract_from_html(&token, &parsed, &host, &deep.html, max_images);
+            let mut entry = extract_from_html(
+                &token,
+                &parsed,
+                &host,
+                &deep.html,
+                max_images,
+                domain_rule.as_ref(),
+            );
+            entry.deep_scanned = true;
+            entry.used_auth_profile = has_saved_prof;
             if !deep.title.trim().is_empty() {
                 entry.title = deep.title;
             }
@@ -264,6 +403,7 @@ impl LnkScanState {
             .await
             .map_err(|e| format!("Không truy cập được trang: {}", e))?;
         let final_url = resp.url().clone();
+        let final_host = final_url.host_str().unwrap_or(&host).to_lowercase();
         let ctype = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -273,23 +413,59 @@ impl LnkScanState {
 
         // Direct image URL
         if ctype.starts_with("image/") {
+            let fname = final_url.path().rsplit('/').next().unwrap_or("Image").to_string();
             let photo = LnkPhotoItem {
                 index: 0,
                 url: final_url.to_string(),
-                alt: "Image".to_string(),
+                alt: fname.clone(),
                 preview_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=thumb", token),
                 full_url: format!("/api/lnkscan/media?token={}&kind=photo&idx=0&size=full", token),
             };
             let entry = ScannedEntry {
                 token: token.clone(),
                 url: final_url.to_string(),
-                host: host.clone(),
-                title: final_url.path().rsplit('/').next().unwrap_or("Image").to_string(),
+                host: final_host.clone(),
+                source_kind: detect_source_kind(&final_host, final_url.as_str()),
+                title: fname,
+                description: "Ảnh trực tiếp".to_string(),
                 kind: "image".to_string(),
                 thumb_url: final_url.to_string(),
-                photos: vec![photo.clone()],
+                photos: vec![photo],
                 videos: Vec::new(),
+                direct_video_url: String::new(),
+                duration: None,
                 article: None,
+                raw_html: String::new(),
+                deep_scanned: false,
+                used_auth_profile: false,
+                domain_rule_active: false,
+            };
+            let res = serialize_scanned(&entry);
+            self.tokens.lock().unwrap().insert(token, entry);
+            return Ok(res);
+        }
+
+        // Direct video URL
+        if ctype.starts_with("video/") {
+            let fname = final_url.path().rsplit('/').next().unwrap_or("Video").to_string();
+            let entry = ScannedEntry {
+                token: token.clone(),
+                url: final_url.to_string(),
+                host: final_host.clone(),
+                source_kind: detect_source_kind(&final_host, final_url.as_str()),
+                title: fname,
+                description: "Video trực tiếp".to_string(),
+                kind: "video".to_string(),
+                thumb_url: String::new(),
+                photos: Vec::new(),
+                videos: vec![final_url.to_string()],
+                direct_video_url: final_url.to_string(),
+                duration: None,
+                article: None,
+                raw_html: String::new(),
+                deep_scanned: false,
+                used_auth_profile: false,
+                domain_rule_active: false,
             };
             let res = serialize_scanned(&entry);
             self.tokens.lock().unwrap().insert(token, entry);
@@ -301,7 +477,15 @@ impl LnkScanState {
             .await
             .map_err(|e| format!("Không đọc được HTML: {}", e))?;
 
-        let (entry, res) = extract_from_html(&token, &final_url, &host, &html_text, max_images);
+        let entry = extract_from_html(
+            &token,
+            &final_url,
+            &final_host,
+            &html_text,
+            max_images,
+            domain_rule.as_ref(),
+        );
+        let res = serialize_scanned(&entry);
         self.tokens.lock().unwrap().insert(token, entry);
         Ok(res)
     }
@@ -315,32 +499,73 @@ impl LnkScanState {
         quality: &str,
         fmt: &str,
     ) -> Option<(Vec<u8>, String)> {
-        let img_url = {
+        if kind == "page" {
+            let png = self.page_shots.lock().unwrap().get(token).cloned()?;
+            return Some((png, "image/png".to_string()));
+        }
+
+        let (target_url, referer) = {
             let map = self.tokens.lock().unwrap();
             let entry = map.get(token)?;
-            if kind == "thumb" {
+            let url = if kind == "thumb" {
                 if !entry.thumb_url.is_empty() {
                     entry.thumb_url.clone()
                 } else {
                     entry.photos.first()?.url.clone()
                 }
+            } else if kind == "video" {
+                if !entry.direct_video_url.is_empty() {
+                    entry.direct_video_url.clone()
+                } else {
+                    return None;
+                }
             } else {
                 entry.photos.get(idx)?.url.clone()
-            }
+            };
+            (url, entry.url.clone())
         };
 
-        let cache_key = format!("{}|{}|{}|{}", img_url, size, quality, fmt);
-        let cached_final = self.media_cache.lock().unwrap().get(&cache_key).cloned();
-        if let Some(hit) = cached_final {
+        if kind == "video" {
+            let resp = self
+                .http
+                .get(&target_url)
+                .header(header::REFERER, &referer)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let mime = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("video/mp4")
+                .split(';')
+                .next()
+                .unwrap_or("video/mp4")
+                .to_string();
+            let bytes = resp.bytes().await.ok()?.to_vec();
+            return Some((bytes, mime));
+        }
+
+        let cache_key = format!("{}|{}|{}|{}", target_url, size, quality, fmt);
+        if let Some(hit) = self.media_cache.lock().unwrap().get(&cache_key).cloned() {
             return Some(hit);
         }
 
-        let raw_key = format!("RAW|{}", img_url);
+        let raw_key = format!("RAW|{}", target_url);
         let cached_raw = self.media_cache.lock().unwrap().get(&raw_key).cloned();
         let (raw_bytes, raw_mime) = if let Some(hit) = cached_raw {
             hit
         } else {
-            let resp = self.http.get(&img_url).send().await.ok()?;
+            let resp = self
+                .http
+                .get(&target_url)
+                .header(header::REFERER, &referer)
+                .send()
+                .await
+                .ok()?;
             if !resp.status().is_success() {
                 return None;
             }
@@ -385,6 +610,7 @@ impl LnkScanState {
         url: &str,
         target: &str,
         formats: Vec<String>,
+        quality: Option<String>,
         image_quality: Option<String>,
         image_format: Option<String>,
         chapter_count: usize,
@@ -415,6 +641,8 @@ impl LnkScanState {
             url: eff_url.clone(),
             status: "queued".to_string(),
             progress: 0.0,
+            detail: "Đang chờ...".to_string(),
+            output_path: String::new(),
             output_paths: Vec::new(),
             error: String::new(),
         };
@@ -422,73 +650,141 @@ impl LnkScanState {
 
         let tasks_arc = self.tasks.clone();
         let http = self.http.clone();
+        let vid_q = quality.unwrap_or(cfg.quality.clone());
         let img_q = image_quality.unwrap_or(cfg.image_quality.clone());
         let img_f = image_format.unwrap_or(cfg.image_format.clone());
+        let cookies_file = cfg.cookies_file.clone();
         let out_dir = PathBuf::from(&cfg.download_dir);
+        let slice_h = cfg.slice_height.clamp(900, 3000);
+        let use_auth = cfg.use_auth_profile;
+        let auth_browser = cfg.auth_browser.clone();
         let target_s = target.to_string();
         let tid = task_id.clone();
 
         tokio::spawn(async move {
             let _ = fs::create_dir_all(&out_dir);
-            set_task_status(&tasks_arc, &tid, "running", 10.0, None, None);
+            set_task_status(&tasks_arc, &tid, "running", 10.0, "Đang chuẩn bị...", None, None);
 
             let safe_title: String = title
                 .chars()
-                .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .take(64)
                 .collect::<String>()
                 .trim()
                 .to_string();
-            let base_name = if safe_title.is_empty() { "lnkscan_item".to_string() } else { safe_title };
+            let base_name = if safe_title.is_empty() {
+                "lnkscan_item".to_string()
+            } else {
+                safe_title
+            };
 
-            let result: Result<Vec<String>, String> = match target_s.as_str() {
+            let result: Result<(Vec<String>, String), String> = match target_s.as_str() {
                 "article" => {
                     let mut saved = Vec::new();
+                    let want_md = formats.is_empty() || formats.iter().any(|f| f == "md");
+                    let want_long = formats.iter().any(|f| f == "long_image");
+                    let want_slices = formats.iter().any(|f| f == "slices");
+
                     if let Some(art) = entry.as_ref().and_then(|e| e.article.as_ref()) {
-                        let mut full_md = art.markdown.clone();
-                        let max_ch = chapter_count.clamp(1, 30);
-                        if max_ch > 1 && !art.next_chapter_url.is_empty() {
-                            let mut next_u = art.next_chapter_url.clone();
-                            let mut visited = HashSet::new();
-                            visited.insert(eff_url.clone());
-                            for ch_i in 2..=max_ch {
-                                if next_u.is_empty() || !visited.insert(next_u.clone()) {
+                        if want_md {
+                            let mut full_md = art.markdown.clone();
+                            let max_ch = chapter_count.clamp(1, 30);
+                            if max_ch > 1 && !art.next_chapter_url.is_empty() {
+                                let mut next_u = art.next_chapter_url.clone();
+                                let mut visited = HashSet::new();
+                                visited.insert(eff_url.clone());
+                                for ch_i in 2..=max_ch {
+                                    if next_u.is_empty() || !visited.insert(next_u.clone()) {
+                                        break;
+                                    }
+                                    if let Ok(r) = http.get(&next_u).send().await {
+                                        if r.status().is_success() {
+                                            let fu = r.url().clone();
+                                            let h = fu.host_str().unwrap_or("").to_lowercase();
+                                            if let Ok(ht) = r.text().await {
+                                                let ch_entry = extract_from_html("ch", &fu, &h, &ht, 100, None);
+                                                if let Some(ca) = ch_entry.article {
+                                                    full_md.push_str("\n\n---\n\n");
+                                                    full_md.push_str(&ca.markdown);
+                                                    next_u = ca.next_chapter_url;
+                                                    set_task_status(
+                                                        &tasks_arc,
+                                                        &tid,
+                                                        "running",
+                                                        10.0 + 70.0 * (ch_i as f64 / max_ch as f64),
+                                                        &format!("Đang gộp chương {}/{}", ch_i, max_ch),
+                                                        None,
+                                                        None,
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
-                                if let Ok(r) = http.get(&next_u).send().await {
-                                    if r.status().is_success() {
-                                        let fu = r.url().clone();
-                                        let h = fu.host_str().unwrap_or("").to_lowercase();
-                                        if let Ok(ht) = r.text().await {
-                                            let (ch_entry, _) = extract_from_html("ch", &fu, &h, &ht, 100);
-                                            if let Some(ca) = ch_entry.article {
-                                                full_md.push_str("\n\n---\n\n");
-                                                full_md.push_str(&ca.markdown);
-                                                next_u = ca.next_chapter_url;
-                                                set_task_status(
-                                                    &tasks_arc,
-                                                    &tid,
-                                                    "running",
-                                                    10.0 + 80.0 * (ch_i as f64 / max_ch as f64),
-                                                    None,
-                                                    None,
-                                                );
-                                                continue;
+                            }
+                            let md_path = out_dir.join(format!("{}.md", base_name));
+                            if let Err(e) = fs::write(&md_path, &full_md) {
+                                saved.clear();
+                                let _ = e;
+                            } else {
+                                saved.push(md_path.to_string_lossy().to_string());
+                            }
+                        }
+
+                        if want_long || want_slices {
+                            set_task_status(
+                                &tasks_arc,
+                                &tid,
+                                "running",
+                                75.0,
+                                "Đang chụp ảnh trang bài viết...",
+                                None,
+                                None,
+                            );
+                            if let Ok(deep) = cdp::deep_scan_url(&eff_url, use_auth, Some(&auth_browser), 20, true).await {
+                                if let Some(png) = deep.screenshot_png {
+                                    if want_long {
+                                        let p = out_dir.join(format!("{}_full.png", base_name));
+                                        if fs::write(&p, &png).is_ok() {
+                                            saved.push(p.to_string_lossy().to_string());
+                                        }
+                                    }
+                                    if want_slices {
+                                        if let Ok(im) = image::load_from_memory(&png) {
+                                            let (w, h) = im.dimensions();
+                                            let slice_dir = out_dir.join(format!("{}_slices", base_name));
+                                            let _ = fs::create_dir_all(&slice_dir);
+                                            let mut y = 0u32;
+                                            let mut idx = 1usize;
+                                            while y < h {
+                                                let ch = slice_h.min(h - y);
+                                                let sub = im.crop_imm(0, y, w, ch);
+                                                let sp = slice_dir.join(format!("{:03}.png", idx));
+                                                if sub.save(&sp).is_ok() {
+                                                    saved.push(sp.to_string_lossy().to_string());
+                                                }
+                                                y += ch;
+                                                idx += 1;
                                             }
                                         }
                                     }
                                 }
-                                break;
                             }
                         }
-                        if formats.is_empty() || formats.iter().any(|f| f == "md") {
-                            let md_path = out_dir.join(format!("{}.md", base_name));
-                            fs::write(&md_path, &full_md)
-                                .map_err(|e| format!("Lỗi lưu Markdown: {}", e))
-                                .map(|_| saved.push(md_path.to_string_lossy().to_string()))
-                                .map(|_| saved)
+
+                        if saved.is_empty() {
+                            Err("Không xuất được tệp nào.".to_string())
                         } else {
-                            Ok(saved)
+                            let summary = format!("Đã lưu {} tệp bài viết", saved.len());
+                            Ok((saved, summary))
                         }
                     } else {
                         Err("Không có nội dung bài viết để xuất.".to_string())
@@ -496,6 +792,7 @@ impl LnkScanState {
                 }
                 "images" => {
                     let photos = entry.as_ref().map(|e| e.photos.clone()).unwrap_or_default();
+                    let referer = entry.as_ref().map(|e| e.url.clone()).unwrap_or_default();
                     let chosen: Vec<LnkPhotoItem> = if let Some(ref idxs) = photo_indices {
                         let set: HashSet<usize> = idxs.iter().copied().collect();
                         photos.into_iter().filter(|p| set.contains(&p.index)).collect()
@@ -508,9 +805,13 @@ impl LnkScanState {
                         let img_dir = out_dir.join(&base_name);
                         let _ = fs::create_dir_all(&img_dir);
                         let mut saved = Vec::new();
-                        let total = chosen.len() as f64;
+                        let total = chosen.len();
                         for (i, p) in chosen.iter().enumerate() {
-                            if let Ok(resp) = http.get(&p.url).send().await {
+                            let mut req = http.get(&p.url);
+                            if !referer.is_empty() {
+                                req = req.header(header::REFERER, &referer);
+                            }
+                            if let Ok(resp) = req.send().await {
                                 if resp.status().is_success() {
                                     let mime = resp
                                         .headers()
@@ -540,29 +841,59 @@ impl LnkScanState {
                                     }
                                 }
                             }
-                            set_task_status(&tasks_arc, &tid, "running", 10.0 + 85.0 * ((i + 1) as f64 / total), None, None);
+                            set_task_status(
+                                &tasks_arc,
+                                &tid,
+                                "running",
+                                10.0 + 85.0 * ((i + 1) as f64 / total as f64),
+                                &format!("Đang tải ảnh {}/{}", i + 1, total),
+                                None,
+                                None,
+                            );
                         }
-                        Ok(saved)
+                        if saved.is_empty() {
+                            Err("Không tải được ảnh nào (máy chủ từ chối hoặc ảnh lỗi).".to_string())
+                        } else {
+                            let summary = format!("Đã lưu {}/{} ảnh", saved.len(), total);
+                            Ok((vec![img_dir.to_string_lossy().to_string()], summary))
+                        }
                     }
                 }
                 "video" => {
                     let ytdlp_path = match find_ytdlp() {
                         Some(p) => Ok(p),
                         None => {
-                            set_task_status(&tasks_arc, &tid, "running", 15.0, None, None);
+                            set_task_status(&tasks_arc, &tid, "running", 15.0, "Đang tải yt-dlp.exe...", None, None);
                             ensure_ytdlp_downloaded(&http).await
                         }
                     };
                     match ytdlp_path {
                         Ok(ytdlp) => {
+                            set_task_status(&tasks_arc, &tid, "running", 35.0, "Đang tải video bằng yt-dlp...", None, None);
                             let mut cmd = Command::new(ytdlp);
                             cmd.args([
                                 "--no-playlist",
                                 "-o",
                                 &out_dir.join("%(title).80s.%(ext)s").to_string_lossy(),
-                                &eff_url,
-                            ])
-                            .creation_flags(CREATE_NO_WINDOW);
+                            ]);
+                            match vid_q.as_str() {
+                                "1080p" => {
+                                    cmd.args(["-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"]);
+                                }
+                                "720p" => {
+                                    cmd.args(["-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best"]);
+                                }
+                                "audio" => {
+                                    cmd.args(["-x", "--audio-format", "mp3"]);
+                                }
+                                _ => {
+                                    cmd.args(["-f", "bestvideo+bestaudio/best"]);
+                                }
+                            }
+                            if !cookies_file.trim().is_empty() && PathBuf::from(&cookies_file).is_file() {
+                                cmd.args(["--cookies", cookies_file.trim()]);
+                            }
+                            cmd.arg(&eff_url).creation_flags(CREATE_NO_WINDOW);
                             if let Some(deno) = find_deno() {
                                 if let Some(d) = deno.parent() {
                                     let cp = std::env::var("PATH").unwrap_or_default();
@@ -570,8 +901,18 @@ impl LnkScanState {
                                 }
                             }
                             match cmd.output().await {
-                                Ok(o) if o.status.success() => Ok(vec![out_dir.to_string_lossy().to_string()]),
-                                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                                Ok(o) if o.status.success() => Ok((
+                                    vec![out_dir.to_string_lossy().to_string()],
+                                    "Tải video hoàn tất".to_string(),
+                                )),
+                                Ok(o) => {
+                                    let err_txt = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                    Err(if err_txt.is_empty() {
+                                        "yt-dlp tải video thất bại.".to_string()
+                                    } else {
+                                        err_txt.chars().take(240).collect()
+                                    })
+                                }
                                 Err(e) => Err(format!("Không chạy được yt-dlp: {}", e)),
                             }
                         }
@@ -582,8 +923,10 @@ impl LnkScanState {
             };
 
             match result {
-                Ok(paths_out) => set_task_status(&tasks_arc, &tid, "done", 100.0, Some(paths_out), None),
-                Err(err) => set_task_status(&tasks_arc, &tid, "error", 0.0, None, Some(err)),
+                Ok((paths_out, detail)) => {
+                    set_task_status(&tasks_arc, &tid, "completed", 100.0, &detail, Some(paths_out), None)
+                }
+                Err(err) => set_task_status(&tasks_arc, &tid, "failed", 0.0, &err, None, Some(err.clone())),
             }
         });
 
@@ -596,6 +939,7 @@ fn set_task_status(
     id: &str,
     status: &str,
     progress: f64,
+    detail: &str,
     outputs: Option<Vec<String>>,
     err: Option<String>,
 ) {
@@ -603,7 +947,9 @@ fn set_task_status(
         if let Some(t) = list.iter_mut().find(|x| x.id == id) {
             t.status = status.to_string();
             t.progress = progress;
+            t.detail = detail.to_string();
             if let Some(o) = outputs {
+                t.output_path = o.first().cloned().unwrap_or_default();
                 t.output_paths = o;
             }
             if let Some(e) = err {
@@ -613,19 +959,122 @@ fn set_task_status(
     }
 }
 
+fn detect_source_kind(host: &str, url: &str) -> String {
+    let h = host.to_lowercase();
+    let u = url.to_lowercase();
+    if h.contains("youtube.com") || h.contains("youtu.be") {
+        "YouTube".to_string()
+    } else if h.contains("facebook.com") || h.contains("fb.watch") || h.contains("fb.com") {
+        "Facebook".to_string()
+    } else if h.contains("pikpak") {
+        "PikPak".to_string()
+    } else if h.contains("tiktok.com") {
+        "TikTok".to_string()
+    } else if h.contains("truyen") || u.contains("chuong-") || u.contains("chapter") {
+        "WebNovel".to_string()
+    } else {
+        "Web".to_string()
+    }
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn extract_markdown_from_doc(
+    doc: &Html,
+    title: &str,
+    start_selector: Option<&str>,
+    selectors: Option<&[String]>,
+) -> (String, usize, usize, String) {
+    let mut md_lines = vec![format!("# {}", title), String::new()];
+    let mut word_count = 0usize;
+    let mut excerpt_parts: Vec<String> = Vec::new();
+
+    if let Some(sels) = selectors.filter(|s| !s.is_empty()) {
+        for sel_s in sels {
+            if let Ok(sel) = Selector::parse(sel_s) {
+                for el in doc.select(&sel) {
+                    let txt = el.text().collect::<String>();
+                    let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if clean.len() < 3 {
+                        continue;
+                    }
+                    word_count += clean.split_whitespace().count();
+                    if excerpt_parts.len() < 3 {
+                        excerpt_parts.push(clean.clone());
+                    }
+                    md_lines.push(format!("{}\n", clean));
+                }
+            }
+        }
+    } else {
+        let container_sel = Selector::parse("article, main, .chapter-c, #chapter-c, .entry-content, .post-content, body").unwrap();
+        let p_sel = Selector::parse("h1, h2, h3, h4, p, pre, blockquote, li").unwrap();
+        let mut started = start_selector.map(|s| s.trim().is_empty()).unwrap_or(true);
+        let start_node_id = start_selector
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| Selector::parse(s).ok())
+            .and_then(|sel| doc.select(&sel).next().map(|el| el.id()));
+
+        if let Some(root) = doc.select(&container_sel).next() {
+            for el in root.select(&p_sel) {
+                if !started {
+                    if Some(el.id()) == start_node_id {
+                        started = true;
+                    } else {
+                        continue;
+                    }
+                }
+                let txt = el.text().collect::<String>();
+                let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                if clean.len() < 4 {
+                    continue;
+                }
+                word_count += clean.split_whitespace().count();
+                if excerpt_parts.len() < 3 {
+                    excerpt_parts.push(clean.clone());
+                }
+                match el.value().name() {
+                    "h1" => md_lines.push(format!("# {}\n", clean)),
+                    "h2" => md_lines.push(format!("## {}\n", clean)),
+                    "h3" | "h4" => md_lines.push(format!("### {}\n", clean)),
+                    "pre" => md_lines.push(format!("```\n{}\n```\n", txt.trim())),
+                    "blockquote" => md_lines.push(format!("> {}\n", clean)),
+                    "li" => md_lines.push(format!("- {}", clean)),
+                    _ => md_lines.push(format!("{}\n", clean)),
+                }
+            }
+        }
+    }
+
+    let md = md_lines.join("\n");
+    let char_count = md.chars().count();
+    let excerpt: String = excerpt_parts.join(" ").chars().take(240).collect();
+    (md, word_count, char_count, excerpt)
+}
+
 fn extract_from_html(
     token: &str,
     base_url: &Url,
     host: &str,
     html_text: &str,
     max_images: usize,
-) -> (ScannedEntry, Value) {
+    domain_rule: Option<&Value>,
+) -> ScannedEntry {
     let doc = Html::parse_document(html_text);
     let title = doc
         .select(&Selector::parse("meta[property='og:title']").unwrap())
         .next()
         .and_then(|el| el.value().attr("content"))
-        .or_else(|| doc.select(&Selector::parse("title").unwrap()).next().map(|_| ""))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -633,8 +1082,17 @@ fn extract_from_html(
             doc.select(&Selector::parse("title").unwrap())
                 .next()
                 .map(|el| el.text().collect::<String>().trim().to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| host.to_string())
         });
+
+    let og_desc = doc
+        .select(&Selector::parse("meta[property='og:description'], meta[name='description']").unwrap())
+        .next()
+        .and_then(|el| el.value().attr("content"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
 
     let site_name = doc
         .select(&Selector::parse("meta[property='og:site_name']").unwrap())
@@ -660,6 +1118,7 @@ fn extract_from_html(
             let raw_src = el
                 .value()
                 .attr("data-original")
+                .or_else(|| el.value().attr("data-full-src"))
                 .or_else(|| el.value().attr("data-src"))
                 .or_else(|| el.value().attr("src"))
                 .unwrap_or("")
@@ -697,42 +1156,51 @@ fn extract_from_html(
 
     // Extract embedded videos
     let mut videos = Vec::new();
-    if host.contains("youtube.com") || host.contains("youtu.be") || host.contains("tiktok.com") {
+    let mut direct_video_url = String::new();
+    let source_kind = detect_source_kind(host, base_url.as_str());
+    if matches!(source_kind.as_str(), "YouTube" | "TikTok")
+        || (source_kind == "Facebook" && (base_url.as_str().contains("/videos/") || base_url.as_str().contains("/reel") || base_url.as_str().contains("watch")))
+    {
         videos.push(base_url.to_string());
     }
     if let Ok(vid_sel) = Selector::parse("video[src], video source[src]") {
         for el in doc.select(&vid_sel) {
             if let Some(src) = el.value().attr("src") {
                 if let Ok(abs) = base_url.join(src) {
-                    videos.push(abs.to_string());
+                    let s = abs.to_string();
+                    if direct_video_url.is_empty() {
+                        direct_video_url = s.clone();
+                    }
+                    if !videos.contains(&s) {
+                        videos.push(s);
+                    }
                 }
             }
         }
     }
 
-    // Extract readable article markdown
-    let mut md_lines = vec![format!("# {}", title), String::new()];
-    let container_sel = Selector::parse("article, main, .chapter-c, #chapter-c, body").unwrap();
-    let p_sel = Selector::parse("h1, h2, h3, p, pre, li").unwrap();
-    let mut word_count = 0usize;
-    if let Some(root) = doc.select(&container_sel).next() {
-        for el in root.select(&p_sel) {
-            let txt = el.text().collect::<String>();
-            let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-            if clean.len() < 4 {
-                continue;
-            }
-            word_count += clean.split_whitespace().count();
-            match el.value().name() {
-                "h1" => md_lines.push(format!("# {}\n", clean)),
-                "h2" => md_lines.push(format!("## {}\n", clean)),
-                "h3" => md_lines.push(format!("### {}\n", clean)),
-                "pre" => md_lines.push(format!("```\n{}\n```\n", txt.trim())),
-                "li" => md_lines.push(format!("- {}", clean)),
-                _ => md_lines.push(format!("{}\n", clean)),
-            }
-        }
-    }
+    // Apply saved domain rule if available
+    let start_sel = domain_rule
+        .and_then(|r| r.get("start_selector"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let rule_sels: Vec<String> = domain_rule
+        .and_then(|r| r.get("selectors"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rule_applied = start_sel.is_some() || !rule_sels.is_empty();
+
+    let (markdown, word_count, char_count, excerpt) = extract_markdown_from_doc(
+        &doc,
+        &title,
+        start_sel,
+        if rule_sels.is_empty() { None } else { Some(&rule_sels) },
+    );
 
     let next_chapter_url = doc
         .select(&Selector::parse("a[rel='next']").unwrap())
@@ -742,16 +1210,22 @@ fn extract_from_html(
         .map(|u| u.to_string())
         .unwrap_or_default();
 
-    let is_article = word_count >= 35;
+    let is_webnovel = source_kind == "WebNovel" || !next_chapter_url.is_empty();
+    let is_article = word_count >= 25;
     let article = if is_article {
         Some(LnkArticleData {
             title: title.clone(),
             author: String::new(),
-            site_name: site_name.clone(),
+            site_name,
             word_count,
-            markdown: md_lines.join("\n"),
+            char_count,
+            excerpt: excerpt.clone(),
+            markdown,
             next_chapter_url,
             is_article: true,
+            is_webnovel,
+            is_transcript: false,
+            region_applied: rule_applied,
         })
     } else {
         None
@@ -762,48 +1236,128 @@ fn extract_from_html(
     } else {
         photos.first().map(|p| p.url.clone()).unwrap_or_default()
     };
+    let description = if !og_desc.is_empty() {
+        og_desc
+    } else {
+        excerpt
+    };
 
-    let entry = ScannedEntry {
+    ScannedEntry {
         token: token.to_string(),
         url: base_url.to_string(),
         host: host.to_string(),
+        source_kind,
         title,
+        description,
         kind: if !videos.is_empty() {
             "video"
         } else if is_article {
             "article"
         } else {
-            "images"
+            "image"
         }
         .to_string(),
         thumb_url: thumb,
         photos,
         videos,
+        direct_video_url,
+        duration: None,
         article,
-    };
-    let json_val = serialize_scanned(&entry);
-    (entry, json_val)
+        raw_html: html_text.to_string(),
+        deep_scanned: false,
+        used_auth_profile: false,
+        domain_rule_active: rule_applied,
+    }
 }
 
 fn serialize_scanned(e: &ScannedEntry) -> Value {
+    let has_video = !e.videos.is_empty();
+    let has_images = !e.photos.is_empty();
+    let has_article = e.article.is_some();
+
+    let mut available_types: Vec<&'static str> = Vec::new();
+    if has_video {
+        available_types.push("video");
+    }
+    if has_images {
+        available_types.push("image");
+    }
+    if has_article {
+        available_types.push("article");
+    }
+
+    let photo_proxy_urls: Vec<String> = e.photos.iter().map(|p| p.full_url.clone()).collect();
+    let photo_thumb_proxy_urls: Vec<String> = e.photos.iter().map(|p| p.preview_url.clone()).collect();
+    let photo_names: Vec<String> = e
+        .photos
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if !p.alt.trim().is_empty() {
+                p.alt.clone()
+            } else {
+                p.url
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("image_{:03}.jpg", i + 1))
+            }
+        })
+        .collect();
+
+    let thumb_proxy_url = if !e.thumb_url.is_empty() || !e.photos.is_empty() {
+        format!("/api/lnkscan/media?token={}&kind=thumb", e.token)
+    } else {
+        String::new()
+    };
+    let video_proxy_url = if !e.direct_video_url.is_empty() {
+        format!("/api/lnkscan/media?token={}&kind=video", e.token)
+    } else {
+        String::new()
+    };
+
     json!({
         "ok": true,
         "token": e.token,
         "url": e.url,
         "host": e.host,
+        "source_kind": e.source_kind,
         "title": e.title,
+        "description": e.description,
+        "error": "",
         "kind": e.kind,
-        "thumb_url": format!("/api/lnkscan/media?token={}&kind=thumb", e.token),
+        "available_types": available_types,
+        "has_video": has_video,
+        "has_article": has_article,
+        "duration": e.duration,
+        "thumb_proxy_url": thumb_proxy_url,
+        "thumb_url": thumb_proxy_url,
+        "video_proxy_url": video_proxy_url,
         "photo_count": e.photos.len(),
+        "photo_proxy_urls": photo_proxy_urls,
+        "photo_thumb_proxy_urls": photo_thumb_proxy_urls,
+        "photo_names": photo_names,
         "photos": e.photos,
         "video_count": e.videos.len(),
         "videos": e.videos,
-        "has_article": e.article.is_some(),
+        "deep_scanned": e.deep_scanned,
+        "used_auth_profile": e.used_auth_profile,
+        "has_fullres_resolver": e.deep_scanned,
+        "domain_rule_active": e.domain_rule_active,
         "article": e.article.as_ref().map(|a| json!({
             "title": a.title,
             "site_name": a.site_name,
             "word_count": a.word_count,
+            "char_count": a.char_count,
+            "excerpt": a.excerpt,
             "has_next_chapter": !a.next_chapter_url.is_empty(),
+            "is_webnovel": a.is_webnovel,
+            "is_transcript": a.is_transcript,
+            "region_applied": a.region_applied,
         })),
     })
 }
@@ -866,40 +1420,6 @@ fn transform_image_bytes(
     } else {
         (raw, orig_mime)
     }
-}
-
-fn find_chromium_browsers() -> Vec<(&'static str, &'static str, PathBuf)> {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
-
-    let defs = [
-        ("chrome", "Google Chrome", vec![
-            format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
-            format!(r"{}\Google\Chrome\Application\chrome.exe", pf86),
-            format!(r"{}\Google\Chrome\Application\chrome.exe", local),
-        ]),
-        ("edge", "Microsoft Edge", vec![
-            format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
-            format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf),
-        ]),
-        ("coccoc", "Cốc Cốc", vec![
-            format!(r"{}\CocCoc\Browser\Application\browser.exe", local),
-            format!(r"{}\CocCoc\Browser\Application\browser.exe", pf),
-        ]),
-    ];
-
-    let mut out = Vec::new();
-    for (id, label, cands) in defs {
-        for c in cands {
-            let p = PathBuf::from(c);
-            if p.is_file() {
-                out.push((id, label, p));
-                break;
-            }
-        }
-    }
-    out
 }
 
 pub fn router() -> Router<AppState> {
@@ -976,9 +1496,15 @@ struct MediaQuery {
     #[serde(default = "def_orig")]
     fmt: String,
 }
-fn def_thumb() -> String { "thumb".to_string() }
-fn def_full() -> String { "full".to_string() }
-fn def_orig() -> String { "original".to_string() }
+fn def_thumb() -> String {
+    "thumb".to_string()
+}
+fn def_full() -> String {
+    "full".to_string()
+}
+fn def_orig() -> String {
+    "original".to_string()
+}
 
 #[derive(Deserialize)]
 struct TokenQuery {
@@ -987,6 +1513,16 @@ struct TokenQuery {
 #[derive(Deserialize)]
 struct HostQuery {
     host: String,
+}
+#[derive(Deserialize)]
+struct ApplyRegionPayload {
+    token: String,
+    #[serde(default)]
+    selectors: Vec<String>,
+    #[serde(default)]
+    start_selector: String,
+    #[serde(default)]
+    save_for_domain: bool,
 }
 #[derive(Deserialize)]
 struct ExportPayload {
@@ -998,14 +1534,19 @@ struct ExportPayload {
     target: String,
     #[serde(default)]
     formats: Vec<String>,
+    quality: Option<String>,
     image_quality: Option<String>,
     image_format: Option<String>,
     #[serde(default = "def_one")]
     chapter_count: usize,
     photo_indices: Option<Vec<usize>>,
 }
-fn def_art() -> String { "article".to_string() }
-fn def_one() -> usize { 1 }
+fn def_art() -> String {
+    "article".to_string()
+}
+fn def_one() -> usize {
+    1
+}
 
 #[derive(Deserialize)]
 struct OpenAuthPayload {
@@ -1013,7 +1554,9 @@ struct OpenAuthPayload {
     url: String,
     browser: Option<String>,
 }
-fn def_pikpak() -> String { "https://mypikpak.com".to_string() }
+fn def_pikpak() -> String {
+    "https://mypikpak.com".to_string()
+}
 
 #[derive(Deserialize)]
 struct BrowserQuery {
@@ -1049,7 +1592,11 @@ async fn lnk_media(State(st): State<AppState>, Query(q): Query<MediaQuery>) -> R
             bytes,
         )
             .into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "detail": "Không tìm thấy ảnh xem trước." }))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "Không tìm thấy ảnh xem trước." })),
+        )
+            .into_response(),
     }
 }
 
@@ -1061,22 +1608,28 @@ async fn lnk_article(State(st): State<AppState>, Query(q): Query<TokenQuery>) ->
             "author": art.author,
             "site_name": art.site_name,
             "word_count": art.word_count,
+            "char_count": art.char_count,
             "markdown": art.markdown,
             "has_next_chapter": !art.next_chapter_url.is_empty(),
         }))
         .into_response()
     } else {
-        (StatusCode::NOT_FOUND, Json(json!({ "detail": "Không tìm thấy nội dung bài viết." }))).into_response()
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "Không tìm thấy nội dung bài viết." })),
+        )
+            .into_response()
     }
 }
 
-async fn lnk_summarize(
-    State(st): State<AppState>,
-    Json(p): Json<TokenQuery>,
-) -> Response {
+async fn lnk_summarize(State(st): State<AppState>, Json(p): Json<TokenQuery>) -> Response {
     let entry = st.lnkscan.tokens.lock().unwrap().get(&p.token).cloned();
     let Some(art) = entry.and_then(|e| e.article) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "detail": "Không tìm thấy bài viết để tóm tắt." }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "Không tìm thấy bài viết để tóm tắt." })),
+        )
+            .into_response();
     };
     let sample: String = art.markdown.chars().take(6000).collect();
     let prompt = format!(
@@ -1100,13 +1653,14 @@ async fn lnk_summarize(
     }
 }
 
-async fn lnk_visual_pick(
-    State(st): State<AppState>,
-    Json(p): Json<TokenQuery>,
-) -> Response {
+async fn lnk_visual_pick(State(st): State<AppState>, Json(p): Json<TokenQuery>) -> Response {
     let entry = st.lnkscan.tokens.lock().unwrap().get(&p.token).cloned();
     let Some(e) = entry else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "detail": "Phiên quét không tồn tại." }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "Phiên quét không tồn tại." })),
+        )
+            .into_response();
     };
     let cfg = st.lnkscan.load_config();
     match cdp::deep_scan_url(&e.url, cfg.use_auth_profile, Some(&cfg.auth_browser), 50, true).await {
@@ -1114,11 +1668,18 @@ async fn lnk_visual_pick(
             if let Some(png) = deep.screenshot_png {
                 let (w, h) = image::load_from_memory(&png)
                     .map(|im| im.dimensions())
-                    .unwrap_or((1280, 1800));
-                use base64::Engine;
-                let data_url = format!(
-                    "data:image/png;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(&png)
+                    .unwrap_or((deep.page_width.max(1080), deep.page_height.max(1200)));
+                st.lnkscan.page_shots.lock().unwrap().insert(p.token.clone(), png);
+                // Refresh stored HTML with full rendered DOM so apply-region matches selectors
+                if !deep.html.is_empty() {
+                    if let Some(ent) = st.lnkscan.tokens.lock().unwrap().get_mut(&p.token) {
+                        ent.raw_html = deep.html;
+                    }
+                }
+                let img_url = format!(
+                    "/api/lnkscan/media?token={}&kind=page&t={}",
+                    p.token,
+                    chrono::Utc::now().timestamp_millis()
                 );
                 Json(json!({
                     "ok": true,
@@ -1126,26 +1687,115 @@ async fn lnk_visual_pick(
                     "url": e.url,
                     "width": w,
                     "height": h,
-                    "screenshot": data_url,
+                    "image_url": img_url,
+                    "blocks": deep.blocks,
                 }))
                 .into_response()
             } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": "Không chụp được ảnh trang web." }))).into_response()
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "detail": "Không chụp được ảnh trang web." })),
+                )
+                    .into_response()
             }
         }
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": err }))).into_response(),
     }
 }
 
-async fn lnk_apply_region() -> Json<Value> {
-    Json(json!({ "ok": true }))
+async fn lnk_apply_region(
+    State(st): State<AppState>,
+    Json(p): Json<ApplyRegionPayload>,
+) -> Response {
+    let mut map = st.lnkscan.tokens.lock().unwrap();
+    let Some(entry) = map.get_mut(&p.token) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "Phiên quét không tồn tại." })),
+        )
+            .into_response();
+    };
+
+    let doc = Html::parse_document(&entry.raw_html);
+    let start_sel = if p.start_selector.trim().is_empty() {
+        None
+    } else {
+        Some(p.start_selector.trim())
+    };
+    let sels = if p.selectors.is_empty() {
+        None
+    } else {
+        Some(p.selectors.as_slice())
+    };
+    let (md, wc, cc, excerpt) = extract_markdown_from_doc(&doc, &entry.title, start_sel, sels);
+
+    let host = entry.host.clone();
+    let title = entry.title.clone();
+    let site_name = entry
+        .article
+        .as_ref()
+        .map(|a| a.site_name.clone())
+        .unwrap_or_else(|| host.clone());
+    let next_ch = entry
+        .article
+        .as_ref()
+        .map(|a| a.next_chapter_url.clone())
+        .unwrap_or_default();
+    let is_webnovel = entry
+        .article
+        .as_ref()
+        .map(|a| a.is_webnovel)
+        .unwrap_or(false);
+
+    entry.article = Some(LnkArticleData {
+        title,
+        author: String::new(),
+        site_name,
+        word_count: wc,
+        char_count: cc,
+        excerpt: excerpt.clone(),
+        markdown: md,
+        next_chapter_url: next_ch,
+        is_article: true,
+        is_webnovel,
+        is_transcript: false,
+        region_applied: true,
+    });
+    if !excerpt.is_empty() {
+        entry.description = excerpt.clone();
+    }
+    let mut domain_rule_active = entry.domain_rule_active;
+    if p.save_for_domain && !host.is_empty() {
+        domain_rule_active = true;
+        entry.domain_rule_active = true;
+    }
+    drop(map);
+
+    if p.save_for_domain && !host.is_empty() {
+        let mut rules = st.lnkscan.load_domain_rules();
+        rules.insert(
+            host,
+            json!({
+                "start_selector": p.start_selector,
+                "selectors": p.selectors,
+            }),
+        );
+        let _ = atomic_write_json(&st.lnkscan.rules_path, &rules);
+    }
+
+    Json(json!({
+        "ok": true,
+        "word_count": wc,
+        "char_count": cc,
+        "excerpt": excerpt,
+        "region_applied": true,
+        "domain_rule_active": domain_rule_active,
+    }))
+    .into_response()
 }
 
 async fn lnk_delete_rule(State(st): State<AppState>, Query(q): Query<HostQuery>) -> Json<Value> {
-    let mut rules: HashMap<String, Value> = fs::read_to_string(&st.lnkscan.rules_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut rules = st.lnkscan.load_domain_rules();
     let removed = rules.remove(&q.host).is_some();
     if removed {
         let _ = atomic_write_json(&st.lnkscan.rules_path, &rules);
@@ -1159,6 +1809,7 @@ async fn lnk_export(State(st): State<AppState>, Json(p): Json<ExportPayload>) ->
         &p.url,
         &p.target,
         p.formats,
+        p.quality,
         p.image_quality,
         p.image_format,
         p.chapter_count,
@@ -1192,49 +1843,83 @@ async fn lnk_put_settings(
     Json(json!(st.lnkscan.save_config(&cfg)))
 }
 
-async fn lnk_auth_status(Query(q): Query<BrowserQuery>) -> Json<Value> {
-    let browsers = find_chromium_browsers();
-    let selected = q
+async fn lnk_auth_status(State(st): State<AppState>, Query(q): Query<BrowserQuery>) -> Json<Value> {
+    let cfg = st.lnkscan.load_config();
+    let browsers = cdp::list_chromium_browsers();
+    let configured = if cfg.auth_browser.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        cfg.auth_browser.clone()
+    };
+    let req_b = q
         .browser
         .as_deref()
         .filter(|b| !b.is_empty() && *b != "auto")
-        .unwrap_or_else(|| browsers.first().map(|x| x.0).unwrap_or("chrome"));
-    let list: Vec<Value> = browsers
+        .or_else(|| {
+            if configured != "auto" {
+                Some(configured.as_str())
+            } else {
+                None
+            }
+        });
+    let chosen = req_b
+        .and_then(|wanted| browsers.iter().find(|b| b.0 == wanted))
+        .or_else(|| browsers.first());
+    let (sel_id, sel_name, browser_available) = match chosen {
+        Some((id, name, _)) => (*id, *name, true),
+        None => ("chrome", "Google Chrome", false),
+    };
+
+    let avail_list: Vec<Value> = browsers
         .iter()
         .map(|(id, name, _)| {
             let dir = paths().data_dir.join(format!("lnkscan_profile_{}", id));
             let bytes = get_dir_size_bytes(&dir);
+            let has_profile = bytes > 4096;
+            let login_open = st.lnkscan.is_auth_browser_open(id);
+            let size_mb = ((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
             json!({
                 "id": id,
                 "name": name,
-                "saved": bytes > 4096,
-                "size_mb": ((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
-                "profile_dir": dir.to_string_lossy(),
+                "has_profile": has_profile,
+                "login_open": login_open,
+                "size_mb": size_mb,
+                "path": dir.to_string_lossy(),
             })
         })
         .collect();
-    let sel_dir = paths().data_dir.join(format!("lnkscan_profile_{}", selected));
-    let sel_mb = ((get_dir_size_bytes(&sel_dir) as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+
+    let sel_dir = paths().data_dir.join(format!("lnkscan_profile_{}", sel_id));
+    let sel_bytes = get_dir_size_bytes(&sel_dir);
+    let sel_mb = ((sel_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    let has_profile = sel_bytes > 4096;
+    let login_open = st.lnkscan.is_auth_browser_open(sel_id);
+
     Json(json!({
-        "browser": selected,
-        "profile_dir": sel_dir.to_string_lossy(),
-        "saved": sel_mb > 0.0,
+        "has_profile": has_profile,
+        "login_open": login_open,
         "size_mb": sel_mb,
-        "browsers": list,
+        "selected_browser": sel_id,
+        "selected_browser_name": sel_name,
+        "configured_browser": configured,
+        "browser_available": browser_available,
+        "path": sel_dir.to_string_lossy(),
+        "available_browsers": avail_list,
     }))
 }
 
-async fn lnk_auth_open(Json(p): Json<OpenAuthPayload>) -> Response {
-    let browsers = find_chromium_browsers();
+async fn lnk_auth_open(State(st): State<AppState>, Json(p): Json<OpenAuthPayload>) -> Response {
+    let browsers = cdp::list_chromium_browsers();
     let picked = p
         .browser
         .as_deref()
+        .filter(|b| !b.is_empty() && *b != "auto")
         .and_then(|wanted| browsers.iter().find(|b| b.0 == wanted))
         .or_else(|| browsers.first());
     let Some((id, name, exe)) = picked else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "detail": "Không tìm thấy Chrome, Edge hoặc Cốc Cốc trên máy." })),
+            Json(json!({ "detail": "Không tìm thấy Chrome, Edge, Brave hoặc Cốc Cốc trên máy." })),
         )
             .into_response();
     };
@@ -1249,13 +1934,16 @@ async fn lnk_auth_open(Json(p): Json<OpenAuthPayload>) -> Response {
         ])
         .spawn();
     match spawn {
-        Ok(_) => Json(json!({
-            "ok": true,
-            "browser": id,
-            "name": name,
-            "profile_dir": profile_dir.to_string_lossy(),
-        }))
-        .into_response(),
+        Ok(child) => {
+            st.lnkscan.auth_children.lock().unwrap().insert(id.to_string(), child);
+            Json(json!({
+                "ok": true,
+                "browser": id,
+                "name": name,
+                "path": profile_dir.to_string_lossy(),
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "detail": format!("Không mở được {}: {}", name, e) })),
@@ -1264,8 +1952,11 @@ async fn lnk_auth_open(Json(p): Json<OpenAuthPayload>) -> Response {
     }
 }
 
-async fn lnk_auth_delete(Query(q): Query<BrowserQuery>) -> Json<Value> {
+async fn lnk_auth_delete(State(st): State<AppState>, Query(q): Query<BrowserQuery>) -> Json<Value> {
     let id = q.browser.as_deref().unwrap_or("chrome");
+    if st.lnkscan.is_auth_browser_open(id) {
+        return Json(json!({ "ok": false, "detail": "Hãy đóng cửa sổ trình duyệt đăng nhập trước khi xóa hồ sơ." }));
+    }
     let dir = paths().data_dir.join(format!("lnkscan_profile_{}", id));
     if dir.is_dir() {
         let _ = fs::remove_dir_all(&dir);

@@ -212,6 +212,30 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     which_in_path("ffmpeg")
 }
 
+pub fn find_ffprobe() -> Option<PathBuf> {
+    if let Some(ff) = find_ffmpeg() {
+        if let Some(dir) = ff.parent() {
+            let sib = dir.join("ffprobe.exe");
+            if sib.is_file() {
+                return Some(sib);
+            }
+        }
+    }
+    let p = paths();
+    for cand in [
+        p.bin_dir.join("ffprobe.exe"),
+        p.data_dir.join("bin").join("ffprobe.exe"),
+        PathBuf::from(r"D:\Anothers\msys2\ucrt64\bin\ffprobe.exe"),
+        PathBuf::from(r"C:\msys64\ucrt64\bin\ffprobe.exe"),
+        PathBuf::from(r"C:\ffmpeg\bin\ffprobe.exe"),
+    ] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    which_in_path("ffprobe")
+}
+
 pub fn find_deno() -> Option<PathBuf> {
     let p = paths();
     for cand in [

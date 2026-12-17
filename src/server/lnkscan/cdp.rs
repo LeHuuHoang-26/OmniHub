@@ -1,11 +1,12 @@
 //! Lightweight Chromium DevTools Protocol (CDP) deep-scan helper for LnkScan.
-//! Launches the user's installed Chrome/Edge/CocCoc in `--headless=new` mode on a free port,
+//! Launches the user's installed Chrome/Edge/Brave/CocCoc in `--headless=new` mode on a free port,
 //! optionally reuses the saved login profile, auto-scrolls SPA/lazy-load pages (PikPak/Facebook),
-//! and captures the final rendered HTML + high-res image URLs without shipping Playwright/Puppeteer.
+//! captures final rendered HTML + high-res image URLs + interactive DOM blocks + full-page PNGs.
 
 use crate::paths::paths;
 use crate::win_sys::{create_child_job_for_pid, kill_pid, CREATE_NO_WINDOW};
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::TcpListener;
@@ -15,11 +16,26 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualBlock {
+    pub id: usize,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub tag: String,
+    pub selector: String,
+    pub text: String,
+}
+
 pub struct DeepScanResult {
     pub html: String,
     pub extra_image_urls: Vec<String>,
     pub title: String,
     pub screenshot_png: Option<Vec<u8>>,
+    pub page_width: u32,
+    pub page_height: u32,
+    pub blocks: Vec<VisualBlock>,
 }
 
 fn pick_free_port() -> u16 {
@@ -30,7 +46,7 @@ fn pick_free_port() -> u16 {
         .unwrap_or(19222)
 }
 
-pub fn find_chromium_exe(preferred: Option<&str>) -> Option<(&'static str, &'static str, PathBuf)> {
+pub fn list_chromium_browsers() -> Vec<(&'static str, &'static str, PathBuf)> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
     let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
@@ -44,6 +60,10 @@ pub fn find_chromium_exe(preferred: Option<&str>) -> Option<(&'static str, &'sta
         ("edge", "Microsoft Edge", vec![
             format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
             format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf),
+        ]),
+        ("brave", "Brave", vec![
+            format!(r"{}\BraveSoftware\Brave-Browser\Application\brave.exe", pf),
+            format!(r"{}\BraveSoftware\Brave-Browser\Application\brave.exe", local),
         ]),
         ("coccoc", "Cốc Cốc", vec![
             format!(r"{}\CocCoc\Browser\Application\browser.exe", local),
@@ -61,6 +81,11 @@ pub fn find_chromium_exe(preferred: Option<&str>) -> Option<(&'static str, &'sta
             }
         }
     }
+    found
+}
+
+pub fn find_chromium_exe(preferred: Option<&str>) -> Option<(&'static str, &'static str, PathBuf)> {
+    let found = list_chromium_browsers();
     if let Some(pref) = preferred.filter(|s| !s.is_empty() && *s != "auto") {
         if let Some(hit) = found.iter().find(|b| b.0 == pref) {
             return Some(hit.clone());
@@ -78,7 +103,7 @@ pub async fn deep_scan_url(
     capture_screenshot: bool,
 ) -> Result<DeepScanResult, String> {
     let Some((browser_id, _name, exe)) = find_chromium_exe(preferred_browser) else {
-        return Err("Không tìm thấy Chrome, Edge hoặc Cốc Cốc để quét sâu JS.".to_string());
+        return Err("Không tìm thấy Chrome, Edge, Brave hoặc Cốc Cốc để quét sâu JS.".to_string());
     };
 
     let port = pick_free_port();
@@ -219,7 +244,7 @@ async fn run_cdp_session(
     // Auto-scroll loop to trigger SPA lazy-loading (PikPak, Facebook, webtoons, etc.)
     let mut last_height = 0i64;
     let mut stable_ticks = 0u8;
-    for _ in 0..10 {
+    for _ in 0..12 {
         let (id, m) = call_cdp(
             "Runtime.evaluate",
             json!({
@@ -232,7 +257,7 @@ async fn run_cdp_session(
             .ok()
             .and_then(|v| v["result"]["result"]["value"].as_i64())
             .unwrap_or(0);
-        tokio::time::sleep(Duration::from_millis(650)).await;
+        tokio::time::sleep(Duration::from_millis(550)).await;
         if h > 0 && h == last_height {
             stable_ticks += 1;
             if stable_ticks >= 2 {
@@ -244,7 +269,16 @@ async fn run_cdp_session(
         }
     }
 
-    // Harvest rendered DOM + highest-res image URLs (currentSrc, largest srcset, data-original)
+    if capture_screenshot {
+        let (id, m) = call_cdp(
+            "Runtime.evaluate",
+            json!({ "expression": "window.scrollTo(0, 0);", "returnByValue": true }),
+        );
+        let _ = send_and_wait(&mut ws, id, m, 5).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Harvest rendered DOM + highest-res image URLs + semantic blocks for visual region picker
     let harvest_js = format!(
         r#"(() => {{
             const urls = new Set();
@@ -269,13 +303,56 @@ async fn run_cdp_session(
                 const m = bg.match(/url\(["']?(https?:\/\/[^"')]+)["']?\)/i);
                 if (m) add(m[1]);
             }}
+            const blocks = [];
+            if ({want_blocks}) {{
+                const cssPath = (el) => {{
+                    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return '#' + el.id;
+                    const parts = [];
+                    let cur = el;
+                    for (let d = 0; d < 4 && cur && cur.nodeType === 1 && cur.tagName !== 'HTML'; d++) {{
+                        let s = cur.tagName.toLowerCase();
+                        if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {{ parts.unshift('#' + cur.id); break; }}
+                        const parent = cur.parentElement;
+                        if (parent) {{
+                            const sibs = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+                            if (sibs.length > 1) s += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
+                        }}
+                        parts.unshift(s);
+                        cur = parent;
+                    }}
+                    return parts.join(' > ');
+                }};
+                const sy = window.scrollY || 0;
+                let bid = 0;
+                for (const el of document.querySelectorAll('h1,h2,h3,h4,p,article,section,main,blockquote,pre,div.chapter-c,#chapter-c')) {{
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 16) continue;
+                    const txt = (el.innerText || '').trim().replace(/\s+/g, ' ');
+                    if (txt.length < 12) continue;
+                    blocks.push({{
+                        id: ++bid,
+                        x: Math.max(0, r.left),
+                        y: Math.max(0, r.top + sy),
+                        w: r.width,
+                        h: r.height,
+                        tag: el.tagName.toLowerCase(),
+                        selector: cssPath(el),
+                        text: txt.slice(0, 120)
+                    }});
+                    if (blocks.length >= 160) break;
+                }}
+            }}
             return {{
                 title: document.title || '',
                 html: document.documentElement ? document.documentElement.outerHTML : '',
-                images: Array.from(urls).slice(0, {})
+                images: Array.from(urls).slice(0, {max_img}),
+                pageWidth: Math.max(document.documentElement.scrollWidth || 1280, window.innerWidth || 1280),
+                pageHeight: Math.min(8000, Math.max(document.body ? document.body.scrollHeight : 1800, window.innerHeight || 1800)),
+                blocks
             }};
         }})()"#,
-        max_images
+        want_blocks = if capture_screenshot { "true" } else { "false" },
+        max_img = max_images
     );
 
     let (id, m) = call_cdp(
@@ -286,6 +363,8 @@ async fn run_cdp_session(
     let val = &eval_resp["result"]["result"]["value"];
     let title = val["title"].as_str().unwrap_or("").to_string();
     let html = val["html"].as_str().unwrap_or("").to_string();
+    let page_width = val["pageWidth"].as_u64().unwrap_or(1280) as u32;
+    let page_height = val["pageHeight"].as_u64().unwrap_or(1800) as u32;
     let extra_image_urls: Vec<String> = val["images"]
         .as_array()
         .map(|arr| {
@@ -294,14 +373,33 @@ async fn run_cdp_session(
                 .collect()
         })
         .unwrap_or_default();
+    let blocks: Vec<VisualBlock> = val["blocks"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| serde_json::from_value::<VisualBlock>(b.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut screenshot_png = None;
     if capture_screenshot {
         let (id, m) = call_cdp(
             "Page.captureScreenshot",
-            json!({ "format": "png", "fromSurface": true }),
+            json!({
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": true,
+                "clip": {
+                    "x": 0,
+                    "y": 0,
+                    "width": page_width.min(1600),
+                    "height": page_height.min(6000),
+                    "scale": 1
+                }
+            }),
         );
-        if let Ok(sc) = send_and_wait(&mut ws, id, m, 15).await {
+        if let Ok(sc) = send_and_wait(&mut ws, id, m, 18).await {
             if let Some(b64) = sc["result"]["data"].as_str() {
                 use base64::Engine;
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -316,5 +414,8 @@ async fn run_cdp_session(
         extra_image_urls,
         title,
         screenshot_png,
+        page_width,
+        page_height,
+        blocks,
     })
 }

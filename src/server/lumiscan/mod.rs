@@ -411,18 +411,40 @@ async fn excel_by_ids(State(st): State<AppState>, Json(payload): Json<IdsPayload
     Json(json!({ "courses": out }))
 }
 
+fn build_preview_data_url(filename: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    let ext = filename.rsplit('.').next().unwrap_or("png").to_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    };
+    format!(
+        "data:{};base64,{}",
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
 async fn capture_upload(State(st): State<AppState>, mut multipart: Multipart) -> Response {
     while let Ok(Some(field)) = multipart.next_field().await {
         let fname = field.file_name().unwrap_or("capture.png").to_string();
         if let Ok(bytes) = field.bytes().await {
             let ocr = st.ocr.clone();
             let raw_vec = bytes.to_vec();
+            let file_size = raw_vec.len();
+            let preview_url = build_preview_data_url(&fname, &raw_vec);
             let res = tokio::task::spawn_blocking(move || ocr.scan_image_bytes(&raw_vec)).await;
             return match res {
                 Ok(Ok(mut val)) => {
                     st.lumiscan.polish_ocr_courses(&mut val);
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("source_name".to_string(), json!(fname));
+                        obj.insert("filename".to_string(), json!(fname));
+                        obj.insert("file_size".to_string(), json!(file_size));
+                        obj.insert("preview_data_url".to_string(), json!(preview_url));
                     }
                     Json(val).into_response()
                 }
@@ -436,19 +458,35 @@ async fn capture_upload(State(st): State<AppState>, mut multipart: Multipart) ->
 
 async fn capture_path(State(st): State<AppState>, Json(payload): Json<PathScanPayload>) -> Response {
     let p = PathBuf::from(&payload.file_path);
+    let fname = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.png")
+        .to_string();
     let del = payload.delete_after;
     let ocr = st.ocr.clone();
+    let fname_c = fname.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let r = ocr.scan_image_file(&p);
+        let raw_bytes = std::fs::read(&p)
+            .map_err(|e| format!("Không thể đọc file ảnh {}: {}", p.display(), e))?;
+        let file_size = raw_bytes.len();
+        let preview_url = build_preview_data_url(&fname_c, &raw_bytes);
+        let r = ocr.scan_image_bytes(&raw_bytes);
         if del {
             let _ = std::fs::remove_file(&p);
         }
-        r
+        r.map(|v| (v, file_size, preview_url))
     })
     .await;
     match res {
-        Ok(Ok(mut val)) => {
+        Ok(Ok((mut val, file_size, preview_url))) => {
             st.lumiscan.polish_ocr_courses(&mut val);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("source_name".to_string(), json!(fname));
+                obj.insert("filename".to_string(), json!(fname));
+                obj.insert("file_size".to_string(), json!(file_size));
+                obj.insert("preview_data_url".to_string(), json!(preview_url));
+            }
             Json(val).into_response()
         }
         Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({"detail": err}))).into_response(),

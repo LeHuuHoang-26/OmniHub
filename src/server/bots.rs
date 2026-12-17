@@ -393,11 +393,36 @@ impl BotManager {
                 g.push_log("--- Bot đã dừng ---");
             } else {
                 g.status = "error".to_string();
-                g.last_error = format!("Bot thoát với mã {:?}", code);
+                let tail_err = g
+                    .logs
+                    .iter()
+                    .rev()
+                    .find(|l| !l.contains("--- Khởi chạy"))
+                    .cloned()
+                    .unwrap_or_default();
+                g.last_error = if tail_err.is_empty() {
+                    format!("Bot thoát ngay với mã {:?}", code)
+                } else {
+                    format!("Bot thoát mã {:?}: {}", code, tail_err.chars().take(180).collect::<String>())
+                };
                 g.push_log(format!("--- Bot thoát với mã {:?} ---", code));
             }
             g.stopping = false;
         });
+
+        // Wait briefly to catch immediate crashes (e.g. missing DLL / PyInstaller stub / syntax error)
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        {
+            let g = rt_arc.lock().unwrap();
+            if g.status == "error" {
+                let err_msg = if g.last_error.is_empty() {
+                    "Bot thoát ngay sau khi khởi chạy. Hãy kiểm tra tab Log.".to_string()
+                } else {
+                    g.last_error.clone()
+                };
+                return Err((StatusCode::BAD_REQUEST, err_msg));
+            }
+        }
 
         Ok(self.serialize_entry(&entry))
     }
@@ -623,6 +648,25 @@ pub fn build_bot_command(entry: &BotEntry) -> Result<(String, Vec<String>, Strin
     if !target.is_file() {
         return Err(format!("Không tìm thấy tệp bot: {}", entry.path));
     }
+    let path_lc = entry.path.to_lowercase().replace('/', "\\");
+    if path_lc.contains("\\build\\pyinstaller\\") && path_lc.ends_with(".exe") {
+        // Check if sibling dist\<Name>\<Name>.exe exists to give an exact actionable hint
+        let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("bot.exe");
+        let stem = target.file_stem().and_then(|n| n.to_str()).unwrap_or("bot");
+        let mut hint = format!(
+            "Bạn đang chọn file trung gian trong `build\\pyinstaller` (thiếu thư mục `_internal` nên không chạy được). "
+        );
+        if let Some(root) = entry.path.to_lowercase().find("\\build\\pyinstaller\\") {
+            let base = &entry.path[..root];
+            let dist_cand = PathBuf::from(base).join("dist").join(stem).join(fname);
+            if dist_cand.is_file() {
+                hint.push_str(&format!("Hãy chọn đúng bản hoàn chỉnh tại: {}", dist_cand.display()));
+            } else {
+                hint.push_str("Hãy chọn file `.exe` trong thư mục `dist\\...` hoặc file `bot.py`.");
+            }
+        }
+        return Err(hint);
+    }
     let cwd = if !entry.cwd.is_empty() && Path::new(&entry.cwd).is_dir() {
         entry.cwd.clone()
     } else {
@@ -747,8 +791,22 @@ async fn create_bot(State(st): State<AppState>, Json(p): Json<BotCreatePayload>)
         Ok(mut item) => {
             if p.start_now {
                 if let Some(id) = item["id"].as_str() {
-                    if let Ok(started) = st.bots.start_bot(id).await {
-                        item = started;
+                    match st.bots.start_bot(id).await {
+                        Ok(started) => item = started,
+                        Err((_code, err_msg)) => {
+                            // Keep the saved bot entry so user can edit path, but return clear warning + error
+                            let fresh = st
+                                .bots
+                                .list_bots()
+                                .into_iter()
+                                .find(|b| b["id"].as_str() == Some(id))
+                                .unwrap_or(item);
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "detail": err_msg, "item": fresh })),
+                            )
+                                .into_response();
+                        }
                     }
                 }
             }

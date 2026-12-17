@@ -34,6 +34,9 @@ Copy-Item -Force $ExeSrc (Join-Path $StageCore "OmniHub.exe")
 Copy-Item -Recurse -Force (Join-Path $Root "web") (Join-Path $StageCore "web")
 Copy-Item -Recurse -Force (Join-Path $Root "assets") (Join-Path $StageCore "assets")
 Copy-Item -Recurse -Force (Join-Path $Root "modules_static\*") (Join-Path $StageCore "modules_static\")
+if (Test-Path (Join-Path $Root "extension")) {
+    Copy-Item -Recurse -Force (Join-Path $Root "extension") (Join-Path $StageCore "extension")
+}
 Copy-Item -Force (Join-Path $PSScriptRoot "Uninstall_OmniHub.bat") (Join-Path $StageCore "Uninstall_OmniHub.bat")
 Copy-Item -Force (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $StageCore "uninstall.ps1")
 

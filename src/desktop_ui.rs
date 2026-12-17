@@ -50,7 +50,14 @@ const PYWEBVIEW_BRIDGE_JS: &str = r#"
   window.pywebview = {
     api: {
       pick_folder: (initDir) => callNative('pick_folder', { init_dir: initDir || '' }),
-      pick_files: (kind, multiple) => callNative('pick_files', { kind: kind || 'all', multiple: Boolean(multiple) }),
+      pick_files: (arg1, arg2) => {
+        if (typeof arg1 === 'boolean') {
+          const flt = Array.isArray(arg2) ? arg2.join(' ') : String(arg2 || '');
+          const kind = flt.toLowerCase().includes('txt') ? 'cookies' : 'all';
+          return callNative('pick_files', { kind, multiple: arg1 });
+        }
+        return callNative('pick_files', { kind: arg1 || 'all', multiple: Boolean(arg2) });
+      },
       save_text_file: (content, suggested, filter) => callNative('save_text_file', { content: String(content || ''), suggested: suggested || 'export.txt', filter: filter || '' }),
       save_binary_base64: (dataUrl, suggested, filter) => callNative('save_binary_base64', { data_url: String(dataUrl || ''), suggested: suggested || 'export.png', filter: filter || '' }),
       capture_screen_region: () => callNative('capture_screen_region', {}),
@@ -215,6 +222,7 @@ pub fn run_desktop_shell(
                         "images" => dlg.add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "bmp"]),
                         "excel" => dlg.add_filter("Excel / CSV", &["xlsx", "xlsm", "xls", "csv"]),
                         "cookies" => dlg.add_filter("Cookies", &["txt"]),
+                        "bot" => dlg.add_filter("Bot / Script", &["exe", "py", "pyw", "bat", "cmd", "ps1", "js"]),
                         _ => dlg,
                     };
                     let picked = if multi {

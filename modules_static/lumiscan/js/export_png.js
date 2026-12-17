@@ -1,7 +1,7 @@
 /** Lazy-loaded high-DPI PNG timetable renderer for LumiScan. */
 
 import { DAY_NAMES, PALETTE, api, getPastelTheme, showToast, state } from "./core.js?v=3";
-import { computeDateLabel, getPeriodMap } from "./semester_time.js?v=3";
+import { computeDateLabel, getPeriodMap } from "./semester_time.js?v=4";
 
 export async function exportTimetablePng() {
   const profile = state.app.active_profile;

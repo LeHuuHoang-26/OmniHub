@@ -6,7 +6,7 @@ import {
   computeAnchorMondayIso,
   computeSemesterSnapshot,
   buildSemesterPreviewHtml,
-} from "./semester_time.js?v=3";
+} from "./semester_time.js?v=4";
 import { renderTimetable } from "./timetable.js?v=3";
 
 let initialized = false;

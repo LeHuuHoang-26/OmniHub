@@ -284,3 +284,172 @@ export function buildSemesterPreviewHtml(week1Monday, anchorWeek, courses) {
     <div>Trạng thái hiện tại: ${statusMap[snap.status] || ""}</div>
   `;
 }
+
+/** Parse Vietnamese `dd/mm/yyyy` (or `d/m/yyyy` / `dd-mm-yyyy`) into ISO `YYYY-MM-DD`, validating calendar date. */
+export function parseDmyToIso(str) {
+  const s = String(str || "").trim();
+  if (!s) return "";
+  const iso = parseIsoDate(s);
+  if (iso) return toIsoDate(iso);
+  const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (!m) return null;
+  const da = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const y = Number(m[3]);
+  if (y < 1900 || y > 2199) return null;
+  const d = new Date(y, mo, da);
+  if (d.getFullYear() !== y || d.getMonth() !== mo || d.getDate() !== da) return null;
+  return toIsoDate(d);
+}
+
+/**
+ * Upgrade every native `<input type="date">` inside `root` into a Vietnamese `dd/mm/yyyy`
+ * text input paired with a calendar icon button (native `showPicker()` popup).
+ * Preserves the original element's `#id`, ISO `.value` contract, and `"change"` events transparently.
+ */
+export function enhanceVietnameseDateInputs(root = document) {
+  const valDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  const getRaw = (el) => (valDesc && valDesc.get ? valDesc.get.call(el) : el.value);
+  const setRaw = (el, v) => {
+    if (valDesc && valDesc.set) valDesc.set.call(el, v);
+    else el.value = v;
+  };
+  const isoToDmy = (iso) => {
+    const d = parseIsoDate(iso);
+    return d ? formatDateDMY(d) : "";
+  };
+
+  root.querySelectorAll('input[type="date"]').forEach((native) => {
+    if (native.dataset.vnDateEnhanced === "1") return;
+    native.dataset.vnDateEnhanced = "1";
+
+    const wrap = document.createElement("div");
+    wrap.className = "vn-date-wrap";
+    native.parentNode.insertBefore(wrap, native);
+    wrap.appendChild(native);
+
+    native.classList.add("vn-date-native");
+    native.tabIndex = -1;
+    native.setAttribute("aria-hidden", "true");
+
+    const display = document.createElement("input");
+    display.type = "text";
+    display.className = "text-input vn-date-display";
+    display.placeholder = "dd/mm/yyyy";
+    display.inputMode = "numeric";
+    display.maxLength = 10;
+    display.autocomplete = "off";
+    display.spellcheck = false;
+    display.dataset.vnDateFor = native.id || "";
+    display.value = isoToDmy(getRaw(native));
+
+    const calBtn = document.createElement("button");
+    calBtn.type = "button";
+    calBtn.className = "vn-date-btn";
+    calBtn.title = "Chọn ngày từ lịch";
+    calBtn.setAttribute("aria-label", "Chọn ngày từ lịch");
+    calBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="3"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>';
+
+    wrap.appendChild(display);
+    wrap.appendChild(calBtn);
+
+    // Sync any programmatic `el.value = "YYYY-MM-DD"` straight into the visible `dd/mm/yyyy` input
+    if (valDesc && valDesc.get && valDesc.set) {
+      Object.defineProperty(native, "value", {
+        configurable: true,
+        get() {
+          return valDesc.get.call(this);
+        },
+        set(v) {
+          const next = v == null ? "" : String(v);
+          valDesc.set.call(this, next);
+          display.value = isoToDmy(next);
+          display.classList.remove("vn-date-invalid");
+        },
+      });
+    }
+
+    // Redirect <label for="..."> clicks to the visible dd/mm/yyyy input
+    if (native.id) {
+      root.querySelectorAll(`label[for="${native.id}"]`).forEach((lbl) => {
+        lbl.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          display.focus();
+          display.select();
+        });
+      });
+    }
+
+    // Calendar button opens the native date picker popup
+    calBtn.addEventListener("click", () => {
+      if (typeof native.showPicker === "function") {
+        try {
+          native.showPicker();
+          return;
+        } catch (_e) {}
+      }
+      native.focus();
+      native.click();
+    });
+
+    // When user chooses a date from the native calendar popup, mirror to dd/mm/yyyy
+    native.addEventListener("change", () => {
+      display.value = isoToDmy(getRaw(native));
+      display.classList.remove("vn-date-invalid");
+    });
+
+    const commitDisplay = (revertOnInvalid = false) => {
+      const txt = display.value.trim();
+      if (!txt) {
+        display.classList.remove("vn-date-invalid");
+        if (getRaw(native) !== "") {
+          setRaw(native, "");
+          native.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        return;
+      }
+      const iso = parseDmyToIso(txt);
+      if (iso) {
+        display.classList.remove("vn-date-invalid");
+        display.value = isoToDmy(iso);
+        if (getRaw(native) !== iso) {
+          setRaw(native, iso);
+          native.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      } else if (revertOnInvalid) {
+        display.classList.remove("vn-date-invalid");
+        display.value = isoToDmy(getRaw(native));
+      } else {
+        display.classList.add("vn-date-invalid");
+      }
+    };
+
+    // Auto-insert `/` while typing digits (`04012027` -> `04/01/2027`)
+    display.addEventListener("input", () => {
+      const digits = display.value.replace(/\D/g, "").slice(0, 8);
+      let fmt = digits;
+      if (digits.length > 4) {
+        fmt = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+      } else if (digits.length > 2) {
+        fmt = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+      }
+      if (display.value !== fmt) display.value = fmt;
+      if (digits.length === 8) {
+        commitDisplay(false);
+      } else if (digits.length === 0) {
+        commitDisplay(false);
+      } else {
+        display.classList.remove("vn-date-invalid");
+      }
+    });
+
+    display.addEventListener("blur", () => commitDisplay(true));
+    display.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        commitDisplay(true);
+      }
+    });
+  });
+}

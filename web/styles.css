@@ -1075,8 +1075,9 @@ code {
 }
 
 .fb-lightbox-shell {
-  width: 100%;
-  max-width: min(1160px, 94vw);
+  width: min(1160px, 94vw);
+  height: min(90vh, 860px);
+  max-width: 94vw;
   max-height: 94vh;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1133,7 +1134,7 @@ code {
 .fb-lightbox-stage {
   position: relative;
   flex: 1;
-  min-height: 300px;
+  min-height: 0;
   background: #0d0b0a;
   display: flex;
   align-items: center;
@@ -1166,7 +1167,7 @@ code {
 .fb-lb-img,
 .fb-lb-video {
   max-width: 100%;
-  max-height: 74vh;
+  max-height: 100%;
   border-radius: 8px;
   object-fit: contain;
 }
@@ -1178,6 +1179,11 @@ code {
   user-select: none;
   -webkit-user-drag: none;
   image-rendering: auto;
+  transition: opacity 0.12s ease;
+}
+
+.fb-lb-img.is-swapping {
+  opacity: 0.68;
 }
 
 .fb-lb-img.pixel-zoomed {
@@ -1267,8 +1273,18 @@ code {
 }
 
 .fb-lb-loader {
-  color: #e6dfd8;
-  font-size: 13px;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(15, 12, 10, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f0e9e2;
+  font-size: 12.5px;
+  pointer-events: none;
+  z-index: 3;
 }
 
 .fb-lb-error {

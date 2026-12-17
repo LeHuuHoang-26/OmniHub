@@ -13,7 +13,7 @@ import {
   normalizeToMondayIso,
   parseTimeToMinutes,
   toIsoDate,
-} from "./semester_time.js?v=3";
+} from "./semester_time.js?v=4";
 
 let ctxRef = null;
 

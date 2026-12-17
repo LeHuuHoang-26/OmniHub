@@ -68,6 +68,7 @@ export function initLnkScan(_ctx) {
   let authPollTimer = null;
   let prefetchPollTimer = null;
   let lbSeq = 0;
+  let lbLoaderTimer = null;
 
   function getEffectiveImageQuality(item) {
     if (item && item.selectedImgQuality) return item.selectedImgQuality;
@@ -319,7 +320,10 @@ export function initLnkScan(_ctx) {
     const strip = $("#fbLbStrip");
 
     clearLightboxError();
-    if (loader) loader.classList.remove("hidden");
+    if (lbLoaderTimer) {
+      clearTimeout(lbLoaderTimer);
+      lbLoaderTimer = null;
+    }
     if (titleEl) titleEl.textContent = item.title || item.url || "Xem trước";
     if (descEl) descEl.textContent = item.description || item.url || "";
     if (kindBadge) {
@@ -332,16 +336,21 @@ export function initLnkScan(_ctx) {
     }
 
     if (kind === "video") {
+      if (loader) loader.classList.remove("hidden");
       if (counter) counter.textContent = item.duration ? formatDuration(item.duration) : "Video";
       if (img) {
         img.classList.add("hidden");
+        img.classList.remove("is-swapping");
         img.removeAttribute("src");
       }
       if (imgQualSel) imgQualSel.classList.add("hidden");
       if (zoomControls) zoomControls.classList.add("hidden");
       if (prevBtn) prevBtn.classList.add("hidden");
       if (nextBtn) nextBtn.classList.add("hidden");
-      if (strip) strip.classList.add("hidden");
+      if (strip) {
+        strip.classList.add("hidden");
+        strip.dataset.stripKey = "";
+      }
       if (qBtn) {
         qBtn.classList.toggle("hidden", !item.video_hd_proxy_url);
         qBtn.textContent = lb.videoHd ? "HD" : "SD";
@@ -354,7 +363,8 @@ export function initLnkScan(_ctx) {
       return;
     }
 
-    if (vid) {
+    // Only touch <video> if it was previously active (avoids useless vid.load() on every photo switch)
+    if (vid && (!vid.classList.contains("hidden") || vid.getAttribute("src"))) {
       try { vid.pause(); } catch {}
       vid.classList.add("hidden");
       vid.removeAttribute("src");
@@ -366,10 +376,6 @@ export function initLnkScan(_ctx) {
       imgQualSel.value = getEffectiveImageQuality(item);
     }
     if (zoomControls) zoomControls.classList.remove("hidden");
-    lb.baseW = 0;
-    lb.baseH = 0;
-    resetLightboxTransform();
-    applyLightboxTransform(false);
 
     const safeIdx = total ? Math.max(0, Math.min(total - 1, lb.photoIndex)) : 0;
     lb.photoIndex = safeIdx;
@@ -379,24 +385,79 @@ export function initLnkScan(_ctx) {
 
     const src = buildPhotoPreviewUrl(item, safeIdx);
     const thumbs = Array.isArray(item.photo_thumb_proxy_urls) ? item.photo_thumb_proxy_urls : photos;
+
+    // Update thumbnail strip WITHOUT rebuilding DOM if same album (zero strip flicker & preserves scroll!)
+    if (strip) {
+      if (total > 1 && total <= 80) {
+        const stripKey = `${item.token || item.url || lb.itemIndex}:${total}`;
+        strip.classList.remove("hidden");
+        if (strip.dataset.stripKey !== stripKey) {
+          strip.dataset.stripKey = stripKey;
+          strip.innerHTML = photos
+            .map(
+              (pUrl, i) => `
+              <button class="fb-lb-thumb ${i === safeIdx ? "active" : ""}" type="button" data-lb-idx="${i}">
+                <img src="${esc(thumbs[i] || pUrl)}" alt="Ảnh ${i + 1}" loading="lazy" />
+              </button>`,
+            )
+            .join("");
+        } else {
+          strip.querySelector(".fb-lb-thumb.active")?.classList.remove("active");
+          const curBtn = strip.querySelector(`.fb-lb-thumb[data-lb-idx="${safeIdx}"]`);
+          if (curBtn) {
+            curBtn.classList.add("active");
+            curBtn.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+          }
+        }
+      } else {
+        strip.classList.add("hidden");
+        strip.dataset.stripKey = "";
+        strip.innerHTML = "";
+      }
+    }
+
     if (img && src) {
-      img.classList.add("hidden");
-      img.classList.remove("pixel-zoomed", "is-zoomed", "dragging");
-      img.style.width = "";
-      img.style.height = "";
-      img.style.transform = "";
-      img.onload = () => {
+      const hasVisibleImg = !img.classList.contains("hidden") && Boolean(img.getAttribute("src"));
+      if (loader) loader.classList.add("hidden");
+      if (hasVisibleImg) {
+        // Delay loader & subtle dim by 180ms so prefetched/fast photos swap seamlessly with ZERO flicker!
+        lbLoaderTimer = setTimeout(() => {
+          if (seq !== lbSeq) return;
+          img.classList.add("is-swapping");
+          if (loader) loader.classList.remove("hidden");
+        }, 180);
+      } else {
+        if (loader) loader.classList.remove("hidden");
+      }
+
+      const commitDecoded = (loadedW, loadedH) => {
         if (seq !== lbSeq) return;
+        if (lbLoaderTimer) {
+          clearTimeout(lbLoaderTimer);
+          lbLoaderTimer = null;
+        }
         if (loader) loader.classList.add("hidden");
-        img.classList.remove("hidden");
-        lb.baseW = img.clientWidth || img.naturalWidth || 1;
-        lb.baseH = img.clientHeight || img.naturalHeight || 1;
+        lb.baseW = 0;
+        lb.baseH = 0;
+        resetLightboxTransform();
+        img.classList.remove("pixel-zoomed", "is-zoomed", "dragging", "is-swapping", "hidden");
+        img.style.width = "";
+        img.style.height = "";
+        img.style.transform = "";
+        img.src = src;
+        applyLightboxTransform(false);
+        requestAnimationFrame(() => {
+          if (seq !== lbSeq) return;
+          lb.baseW = img.clientWidth || loadedW || img.naturalWidth || 1;
+          lb.baseH = img.clientHeight || loadedH || img.naturalHeight || 1;
+        });
+        const nw = loadedW || img.naturalWidth || 0;
+        const nh = loadedH || img.naturalHeight || 0;
         if (counter) {
-          const resLabel = img.naturalWidth && img.naturalHeight ? ` · ${img.naturalWidth}\u00d7${img.naturalHeight}` : "";
+          const resLabel = nw && nh ? ` · ${nw}\u00d7${nh}` : "";
           counter.textContent = total ? `${safeIdx + 1} / ${total}${resLabel}` : "0 / 0";
         }
         if (total > 1) {
-          // Automatic Lightbox lookahead: silently pre-warm +1 and +2 adjacent full-res photos
           const lookahead = total > 2 ? [1, 2] : [1];
           for (const offset of lookahead) {
             const nextIdx = (safeIdx + offset) % total;
@@ -407,7 +468,6 @@ export function initLnkScan(_ctx) {
             }
           }
         }
-        // Mark current photo as cached on its chip if present
         if (item.token) {
           if (!item.prefetch) item.prefetch = { running: false, total, done: 0, failed: 0, cached: [] };
           if (!item.prefetch.cached.includes(safeIdx)) {
@@ -417,30 +477,35 @@ export function initLnkScan(_ctx) {
           }
         }
       };
-      img.onerror = () => {
+
+      // Double-buffer decode off-screen before swapping visible <img>
+      const probe = new Image();
+      probe.decoding = "async";
+      probe.onload = () => {
         if (seq !== lbSeq) return;
+        const nw = probe.naturalWidth || 0;
+        const nh = probe.naturalHeight || 0;
+        if (typeof probe.decode === "function") {
+          probe.decode().then(
+            () => commitDecoded(nw, nh),
+            () => commitDecoded(nw, nh),
+          );
+        } else {
+          commitDecoded(nw, nh);
+        }
+      };
+      probe.onerror = () => {
+        if (seq !== lbSeq) return;
+        if (lbLoaderTimer) {
+          clearTimeout(lbLoaderTimer);
+          lbLoaderTimer = null;
+        }
+        img.classList.remove("is-swapping");
         showLightboxError("Không tải được ảnh xem trước.");
       };
-      img.src = src;
+      probe.src = src;
     } else {
       showLightboxError("Không có ảnh xem trước.");
-    }
-
-    if (strip) {
-      if (total > 1 && total <= 80) {
-        strip.classList.remove("hidden");
-        strip.innerHTML = photos
-          .map(
-            (pUrl, i) => `
-            <button class="fb-lb-thumb ${i === safeIdx ? "active" : ""}" type="button" data-lb-idx="${i}">
-              <img src="${esc(thumbs[i] || pUrl)}" alt="Ảnh ${i + 1}" loading="lazy" />
-            </button>`,
-          )
-          .join("");
-      } else {
-        strip.classList.add("hidden");
-        strip.innerHTML = "";
-      }
     }
   }
 
@@ -475,10 +540,15 @@ export function initLnkScan(_ctx) {
 
   function closeLightbox() {
     lbSeq += 1;
+    if (lbLoaderTimer) {
+      clearTimeout(lbLoaderTimer);
+      lbLoaderTimer = null;
+    }
     const modal = $("#fbLightbox");
     const vid = $("#fbLbVideo");
     const img = $("#fbLbImg");
-    if (vid) {
+    const strip = $("#fbLbStrip");
+    if (vid && (!vid.classList.contains("hidden") || vid.getAttribute("src"))) {
       try { vid.pause(); } catch {}
       vid.classList.add("hidden");
       vid.removeAttribute("src");
@@ -486,11 +556,14 @@ export function initLnkScan(_ctx) {
     }
     if (img) {
       img.classList.add("hidden");
-      img.classList.remove("pixel-zoomed", "is-zoomed", "dragging");
+      img.classList.remove("pixel-zoomed", "is-zoomed", "dragging", "is-swapping");
       img.removeAttribute("src");
       img.style.width = "";
       img.style.height = "";
       img.style.transform = "";
+    }
+    if (strip) {
+      strip.dataset.stripKey = "";
     }
     modal?.classList.add("hidden");
     state.fbLightbox = {

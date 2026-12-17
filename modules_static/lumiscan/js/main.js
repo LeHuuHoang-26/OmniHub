@@ -1,6 +1,6 @@
 import { SCALE_STEPS, state, $, $$, api, showToast, esc } from "./core.js?v=3";
-import { computeWeek1MondayIso, computeSemesterSnapshot } from "./semester_time.js?v=3";
-import { computeFitRowHeight, startLiveClock, renderTimetable, initTimetable } from "./timetable.js?v=4";
+import { computeWeek1MondayIso, computeSemesterSnapshot, enhanceVietnameseDateInputs } from "./semester_time.js?v=4";
+import { computeFitRowHeight, startLiveClock, renderTimetable, initTimetable } from "./timetable.js?v=5";
 
 const viewModules = {};
 const viewPromises = {};
@@ -19,7 +19,7 @@ const VIEW_LOADERS = {
     return mod.initCourses(ctx);
   },
   settings: async () => {
-    const mod = await import("./settings.js?v=4");
+    const mod = await import("./settings.js?v=5");
     return mod.initSettings(ctx);
   },
 };
@@ -317,6 +317,7 @@ let mainInitialized = false;
 async function init() {
   if (mainInitialized) return;
   mainInitialized = true;
+  enhanceVietnameseDateInputs(document);
   initTimetable(ctx);
   bindShellEvents();
   startLiveClock();

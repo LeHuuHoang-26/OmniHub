@@ -444,4 +444,35 @@ mod tests {
         assert!(!compute_needs_login_hint("mypikpak.com", "https://mypikpak.com/s/S1", &hd_photos, true, false));
         assert!(!compute_needs_login_hint("example.org", "https://example.org/gallery", &hd_photos, false, false));
     }
+
+    #[test]
+    fn test_11_lnkscan_disk_cache_write_read_and_cleanup() {
+        use crate::server::lnkscan::{
+            disk_cache_exists, disk_cache_list_indices, disk_cache_read, disk_cache_remove_token,
+            disk_cache_write,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "omnihub_test_disk_cache_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tok = "tok_prefetch_99";
+        assert!(!disk_cache_exists(&root, tok, 0));
+
+        // Atomic write & read back with exact MIME
+        let sample_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        disk_cache_write(&root, tok, 0, &sample_png, "image/png").unwrap();
+        disk_cache_write(&root, tok, 5, &[0xFF, 0xD8, 0xFF], "image/jpeg").unwrap();
+        assert!(disk_cache_exists(&root, tok, 0));
+        assert_eq!(disk_cache_list_indices(&root, tok), vec![0, 5]);
+
+        let (bytes, mime) = disk_cache_read(&root, tok, 0).expect("disk cache hit");
+        assert_eq!(bytes, sample_png);
+        assert_eq!(mime, "image/png");
+
+        // Cleanup single token removes all its cached files cleanly
+        disk_cache_remove_token(&root, tok);
+        assert!(!disk_cache_exists(&root, tok, 0));
+        assert!(disk_cache_list_indices(&root, tok).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -27,9 +27,11 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,34 +143,148 @@ pub struct LnkTask {
     pub error: String,
 }
 
+#[derive(Debug, Clone)]
+struct PrefetchJobState {
+    running: bool,
+    total: usize,
+    done: usize,
+    failed: usize,
+    cached_indices: HashSet<usize>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+pub(crate) fn disk_cache_paths(cache_root: &Path, token: &str, idx: usize) -> (PathBuf, PathBuf) {
+    let safe_tok: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let dir = cache_root.join(if safe_tok.is_empty() { "default" } else { &safe_tok });
+    (
+        dir.join(format!("{:05}.bin", idx)),
+        dir.join(format!("{:05}.mime", idx)),
+    )
+}
+
+pub(crate) fn disk_cache_exists(cache_root: &Path, token: &str, idx: usize) -> bool {
+    let (bin_p, _) = disk_cache_paths(cache_root, token, idx);
+    bin_p.is_file()
+}
+
+pub(crate) fn disk_cache_read(
+    cache_root: &Path,
+    token: &str,
+    idx: usize,
+) -> Option<(Vec<u8>, String)> {
+    let (bin_p, mime_p) = disk_cache_paths(cache_root, token, idx);
+    let bytes = fs::read(&bin_p).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime = fs::read_to_string(&mime_p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    Some((bytes, mime))
+}
+
+pub(crate) fn disk_cache_write(
+    cache_root: &Path,
+    token: &str,
+    idx: usize,
+    bytes: &[u8],
+    mime: &str,
+) -> std::io::Result<()> {
+    let (bin_p, mime_p) = disk_cache_paths(cache_root, token, idx);
+    if let Some(dir) = bin_p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp_p = bin_p.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp_p, bytes)?;
+    if bin_p.exists() {
+        let _ = fs::remove_file(&bin_p);
+    }
+    fs::rename(&tmp_p, &bin_p)?;
+    let _ = fs::write(&mime_p, mime.as_bytes());
+    Ok(())
+}
+
+pub(crate) fn disk_cache_list_indices(cache_root: &Path, token: &str) -> Vec<usize> {
+    let safe_tok: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe_tok.is_empty() {
+        return Vec::new();
+    }
+    let dir = cache_root.join(safe_tok);
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if let Ok(idx) = stem.parse::<usize>() {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+pub(crate) fn disk_cache_remove_token(cache_root: &Path, token: &str) {
+    let safe_tok: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if !safe_tok.is_empty() {
+        let dir = cache_root.join(safe_tok);
+        if dir.is_dir() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 pub struct LnkScanState {
     config_path: PathBuf,
     rules_path: PathBuf,
+    disk_cache_dir: PathBuf,
     http: reqwest::Client,
     tokens: Mutex<HashMap<String, ScannedEntry>>,
     media_cache: Mutex<HashMap<String, (Vec<u8>, String)>>,
     page_shots: Mutex<HashMap<String, Vec<u8>>>,
     auth_children: Mutex<HashMap<String, std::process::Child>>,
     tasks: Arc<Mutex<Vec<LnkTask>>>,
+    prefetch_jobs: Arc<Mutex<HashMap<String, PrefetchJobState>>>,
 }
 
 impl LnkScanState {
     pub fn new() -> Self {
         let p = paths();
+        let disk_cache_dir = p.data_dir.join("lnkscan_cache");
+        // Clean any leftover disk cache from previous app runs
+        if disk_cache_dir.is_dir() {
+            let _ = fs::remove_dir_all(&disk_cache_dir);
+        }
         let http = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_default();
         Self {
             config_path: p.data_dir.join("lnkscan_config.json"),
             rules_path: p.data_dir.join("lnkscan_domain_rules.json"),
+            disk_cache_dir,
             http,
             tokens: Mutex::new(HashMap::new()),
             media_cache: Mutex::new(HashMap::new()),
             page_shots: Mutex::new(HashMap::new()),
             auth_children: Mutex::new(HashMap::new()),
             tasks: Arc::new(Mutex::new(Vec::new())),
+            prefetch_jobs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -187,6 +303,250 @@ impl LnkScanState {
     pub fn clear_media_cache(&self) {
         self.media_cache.lock().unwrap().clear();
         self.page_shots.lock().unwrap().clear();
+        {
+            let mut pj = self.prefetch_jobs.lock().unwrap();
+            for j in pj.values_mut() {
+                j.cancel_flag.store(true, Ordering::Relaxed);
+                j.running = false;
+            }
+            pj.clear();
+        }
+        if self.disk_cache_dir.is_dir() {
+            let _ = fs::remove_dir_all(&self.disk_cache_dir);
+        }
+    }
+
+    pub fn clear_token_cache(&self, token: &str) {
+        if token.trim().is_empty() {
+            self.clear_media_cache();
+            return;
+        }
+        if let Some(j) = self.prefetch_jobs.lock().unwrap().remove(token) {
+            j.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        disk_cache_remove_token(&self.disk_cache_dir, token);
+    }
+
+    pub fn start_prefetch(&self, token: &str, photo_indices: Option<Vec<usize>>) -> Result<Value, String> {
+        let entry = self
+            .tokens
+            .lock()
+            .unwrap()
+            .get(token)
+            .cloned()
+            .ok_or_else(|| "Phiên quét không tồn tại.".to_string())?;
+        if entry.photos.is_empty() {
+            return Err("Mục này không có ảnh để lấy sẵn.".to_string());
+        }
+
+        let target_photos: Vec<LnkPhotoItem> = if let Some(ref idxs) = photo_indices {
+            if idxs.is_empty() {
+                entry.photos.clone()
+            } else {
+                let set: HashSet<usize> = idxs.iter().copied().collect();
+                entry
+                    .photos
+                    .iter()
+                    .filter(|p| set.contains(&p.index))
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            entry.photos.clone()
+        };
+
+        let existing = disk_cache_list_indices(&self.disk_cache_dir, token);
+        let existing_set: HashSet<usize> = existing.iter().copied().collect();
+        let total = target_photos.len();
+        let already_done = target_photos
+            .iter()
+            .filter(|p| existing_set.contains(&p.index))
+            .count();
+
+        // Cancel any previous running prefetch for the same token
+        {
+            let mut jobs = self.prefetch_jobs.lock().unwrap();
+            if let Some(prev) = jobs.get(token) {
+                prev.cancel_flag.store(true, Ordering::Relaxed);
+            }
+            if already_done >= total {
+                jobs.insert(
+                    token.to_string(),
+                    PrefetchJobState {
+                        running: false,
+                        total,
+                        done: already_done,
+                        failed: 0,
+                        cached_indices: existing_set.clone(),
+                        cancel_flag: Arc::new(AtomicBool::new(false)),
+                    },
+                );
+                return Ok(json!({
+                    "ok": true,
+                    "token": token,
+                    "running": false,
+                    "total": total,
+                    "done": already_done,
+                    "failed": 0,
+                    "cached_indices": existing,
+                }));
+            }
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            jobs.insert(
+                token.to_string(),
+                PrefetchJobState {
+                    running: true,
+                    total,
+                    done: already_done,
+                    failed: 0,
+                    cached_indices: existing_set.clone(),
+                    cancel_flag: cancel_flag.clone(),
+                },
+            );
+
+            let jobs_arc = self.prefetch_jobs.clone();
+            let http = self.http.clone();
+            let cache_root = self.disk_cache_dir.clone();
+            let tok_s = token.to_string();
+            let referer = entry.url.clone();
+            let cookies = entry.cookies.clone();
+
+            tokio::spawn(async move {
+                let sem = Arc::new(Semaphore::new(5));
+                let mut handles = Vec::new();
+                for p in target_photos {
+                    if existing_set.contains(&p.index) {
+                        continue;
+                    }
+                    let permit = match sem.clone().acquire_owned().await {
+                        Ok(pt) => pt,
+                        Err(_) => break,
+                    };
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        drop(permit);
+                        break;
+                    }
+                    let http_c = http.clone();
+                    let cache_c = cache_root.clone();
+                    let tok_c = tok_s.clone();
+                    let ref_c = referer.clone();
+                    let ck_c = cookies.clone();
+                    let jobs_c = jobs_arc.clone();
+                    let cancel_c = cancel_flag.clone();
+
+                    handles.push(tokio::spawn(async move {
+                        let _permit = permit;
+                        if cancel_c.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        // Skip if already populated on-demand by Lightbox!
+                        if disk_cache_exists(&cache_c, &tok_c, p.index) {
+                            if let Ok(mut map) = jobs_c.lock() {
+                                if let Some(st) = map.get_mut(&tok_c) {
+                                    if st.cached_indices.insert(p.index) {
+                                        st.done += 1;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        let mut req = http_c.get(&p.url).header(header::REFERER, &ref_c);
+                        if let Some(ck_hdr) = cdp::format_cookie_header(&ck_c, &p.url) {
+                            req = req.header(header::COOKIE, ck_hdr);
+                        }
+                        let mut ok = false;
+                        if let Ok(resp) = req.send().await {
+                            if resp.status().is_success() {
+                                let mime = resp
+                                    .headers()
+                                    .get(header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("image/jpeg")
+                                    .split(';')
+                                    .next()
+                                    .unwrap_or("image/jpeg")
+                                    .to_string();
+                                if let Ok(b) = resp.bytes().await {
+                                    if !b.is_empty()
+                                        && !cancel_c.load(Ordering::Relaxed)
+                                        && disk_cache_write(&cache_c, &tok_c, p.index, &b, &mime)
+                                            .is_ok()
+                                    {
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(mut map) = jobs_c.lock() {
+                            if let Some(st) = map.get_mut(&tok_c) {
+                                if ok {
+                                    if st.cached_indices.insert(p.index) {
+                                        st.done += 1;
+                                    }
+                                } else if !cancel_c.load(Ordering::Relaxed) {
+                                    st.failed += 1;
+                                }
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
+                if let Ok(mut map) = jobs_arc.lock() {
+                    if let Some(st) = map.get_mut(&tok_s) {
+                        st.running = false;
+                    }
+                }
+            });
+        }
+
+        Ok(self.get_prefetch_status(token))
+    }
+
+    pub fn get_prefetch_status(&self, token: &str) -> Value {
+        let mut disk_idxs = disk_cache_list_indices(&self.disk_cache_dir, token);
+        let total_photos = self
+            .tokens
+            .lock()
+            .unwrap()
+            .get(token)
+            .map(|e| e.photos.len())
+            .unwrap_or(0);
+        if let Some(st) = self.prefetch_jobs.lock().unwrap().get(token) {
+            let mut merged: HashSet<usize> = disk_idxs.into_iter().collect();
+            merged.extend(st.cached_indices.iter().copied());
+            let mut sorted: Vec<usize> = merged.into_iter().collect();
+            sorted.sort_unstable();
+            return json!({
+                "ok": true,
+                "token": token,
+                "running": st.running,
+                "total": st.total.max(total_photos),
+                "done": st.done.max(sorted.len()),
+                "failed": st.failed,
+                "cached_indices": sorted,
+            });
+        }
+        disk_idxs.sort_unstable();
+        json!({
+            "ok": true,
+            "token": token,
+            "running": false,
+            "total": total_photos,
+            "done": disk_idxs.len(),
+            "failed": 0,
+            "cached_indices": disk_idxs,
+        })
+    }
+
+    pub fn cancel_prefetch(&self, token: &str) -> Value {
+        if let Some(st) = self.prefetch_jobs.lock().unwrap().get_mut(token) {
+            st.cancel_flag.store(true, Ordering::Relaxed);
+            st.running = false;
+        }
+        self.get_prefetch_status(token)
     }
 
     pub fn active_job_count(&self) -> usize {
@@ -1116,23 +1476,60 @@ impl LnkScanState {
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
 
-        let cache_key = format!("{}|{}|{}|{}", target_url, size, quality, fmt);
-        if let Some((bytes, mime)) = self.media_cache.lock().unwrap().get(&cache_key).cloned() {
-            return (
-                [
-                    (header::CONTENT_TYPE, mime),
-                    (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
-                ],
-                bytes,
-            )
-                .into_response();
+        let is_full_photo = kind == "photo" && size != "thumb";
+        let is_original_passthrough = quality == "original" && fmt == "original";
+
+        // 1. For full-resolution photos: read from DISK cache first (zero RAM bloat, instant SSD hit!)
+        if is_full_photo {
+            if let Some((disk_bytes, disk_mime)) = disk_cache_read(&self.disk_cache_dir, token, idx)
+            {
+                if is_original_passthrough {
+                    return (
+                        [
+                            (header::CONTENT_TYPE, disk_mime),
+                            (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
+                        ],
+                        disk_bytes,
+                    )
+                        .into_response();
+                }
+                let size_s = size.to_string();
+                let quality_s = quality.to_string();
+                let fmt_s = fmt.to_string();
+                if let Ok((out_bytes, out_mime)) = tokio::task::spawn_blocking(move || {
+                    transform_image_bytes(disk_bytes, disk_mime, &size_s, &quality_s, &fmt_s)
+                })
+                .await
+                {
+                    return (
+                        [
+                            (header::CONTENT_TYPE, out_mime),
+                            (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
+                        ],
+                        out_bytes,
+                    )
+                        .into_response();
+                }
+            }
         }
 
-        let raw_key = format!("RAW|{}", target_url);
-        let cached_raw = self.media_cache.lock().unwrap().get(&raw_key).cloned();
-        let (raw_bytes, raw_mime) = if let Some(hit) = cached_raw {
-            hit
-        } else {
+        // 2. For lightweight thumbs/transformed previews: check small RAM cache
+        let cache_key = format!("{}|{}|{}|{}", target_url, size, quality, fmt);
+        if !is_full_photo {
+            if let Some((bytes, mime)) = self.media_cache.lock().unwrap().get(&cache_key).cloned() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
+        }
+
+        // 3. Network fetch (with Referer + session Cookies)
+        let (raw_bytes, raw_mime) = {
             let mut img_req = self.http.get(&target_url).header(header::REFERER, &referer);
             if let Some(ck_hdr) = cdp::format_cookie_header(&cookies, &target_url) {
                 img_req = img_req.header(header::COOKIE, ck_hdr);
@@ -1156,13 +1553,30 @@ impl LnkScanState {
                 return StatusCode::NOT_FOUND.into_response();
             };
             let bytes = b.to_vec();
-            let mut mc = self.media_cache.lock().unwrap();
-            if mc.len() > 80 {
-                mc.clear();
+            if is_full_photo {
+                // Persist full-res photo to disk cache so Lightbox & Export reuse it without RAM growth!
+                let _ = disk_cache_write(&self.disk_cache_dir, token, idx, &bytes, &mime);
+                if let Ok(mut map) = self.prefetch_jobs.lock() {
+                    if let Some(st) = map.get_mut(token) {
+                        if st.cached_indices.insert(idx) {
+                            st.done += 1;
+                        }
+                    }
+                }
             }
-            mc.insert(raw_key, (bytes.clone(), mime.clone()));
             (bytes, mime)
         };
+
+        if is_full_photo && is_original_passthrough {
+            return (
+                [
+                    (header::CONTENT_TYPE, raw_mime),
+                    (header::CACHE_CONTROL, "private, max-age=1800".to_string()),
+                ],
+                raw_bytes,
+            )
+                .into_response();
+        }
 
         let size_s = size.to_string();
         let quality_s = quality.to_string();
@@ -1175,11 +1589,13 @@ impl LnkScanState {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
 
-        let mut mc = self.media_cache.lock().unwrap();
-        if mc.len() > 80 {
-            mc.clear();
+        if !is_full_photo {
+            let mut mc = self.media_cache.lock().unwrap();
+            if mc.len() > 140 {
+                mc.clear();
+            }
+            mc.insert(cache_key, (out_bytes.clone(), out_mime.clone()));
         }
-        mc.insert(cache_key, (out_bytes.clone(), out_mime.clone()));
         (
             [
                 (header::CONTENT_TYPE, out_mime),
@@ -1236,6 +1652,8 @@ impl LnkScanState {
 
         let tasks_arc = self.tasks.clone();
         let http = self.http.clone();
+        let disk_cache_dir = self.disk_cache_dir.clone();
+        let token_s = token.to_string();
         let vid_q = quality.unwrap_or(cfg.quality.clone());
         let img_q = image_quality.unwrap_or(cfg.image_quality.clone());
         let img_f = image_format.unwrap_or(cfg.image_format.clone());
@@ -1428,51 +1846,63 @@ impl LnkScanState {
                         let img_dir = out_dir.join(&base_name);
                         let _ = fs::create_dir_all(&img_dir);
                         let mut saved = Vec::new();
+                        let mut cache_hits = 0usize;
                         let total = chosen.len();
                         for (i, p) in chosen.iter().enumerate() {
-                            let mut req = http.get(&p.url);
-                            if !referer.is_empty() {
-                                req = req.header(header::REFERER, &referer);
-                            }
-                            if let Some(ck_hdr) = cdp::format_cookie_header(&entry_cookies, &p.url) {
-                                req = req.header(header::COOKIE, ck_hdr);
-                            }
-                            if let Ok(resp) = req.send().await {
-                                if resp.status().is_success() {
-                                    let mime = resp
-                                        .headers()
-                                        .get(header::CONTENT_TYPE)
-                                        .and_then(|v| v.to_str().ok())
-                                        .unwrap_or("image/jpeg")
-                                        .to_string();
-                                    if let Ok(raw) = resp.bytes().await {
-                                        let q_c = img_q.clone();
-                                        let f_c = img_f.clone();
-                                        if let Ok((bytes, out_mime)) =
-                                            tokio::task::spawn_blocking(move || {
-                                                transform_image_bytes(
-                                                    raw.to_vec(),
-                                                    mime,
-                                                    "full",
-                                                    &q_c,
-                                                    &f_c,
-                                                )
-                                            })
-                                            .await
-                                        {
-                                            let ext = match out_mime.as_str() {
-                                                "image/png" => "png",
-                                                "image/webp" => "webp",
-                                                "image/gif" => "gif",
-                                                _ => "jpg",
-                                            };
-                                            let fpath =
-                                                img_dir.join(format!("{:03}.{}", i + 1, ext));
-                                            if fs::write(&fpath, &bytes).is_ok() {
-                                                saved.push(fpath.to_string_lossy().to_string());
-                                            }
-                                        }
+                            // Zero-redownload optimization: reuse full-res bytes from disk prefetch cache when available!
+                            let fetched: Option<(Vec<u8>, String)> =
+                                if let Some(hit) = disk_cache_read(&disk_cache_dir, &token_s, p.index) {
+                                    cache_hits += 1;
+                                    Some(hit)
+                                } else {
+                                    let mut req = http.get(&p.url);
+                                    if !referer.is_empty() {
+                                        req = req.header(header::REFERER, &referer);
                                     }
+                                    if let Some(ck_hdr) = cdp::format_cookie_header(&entry_cookies, &p.url) {
+                                        req = req.header(header::COOKIE, ck_hdr);
+                                    }
+                                    match req.send().await {
+                                        Ok(resp) if resp.status().is_success() => {
+                                            let mime = resp
+                                                .headers()
+                                                .get(header::CONTENT_TYPE)
+                                                .and_then(|v| v.to_str().ok())
+                                                .unwrap_or("image/jpeg")
+                                                .split(';')
+                                                .next()
+                                                .unwrap_or("image/jpeg")
+                                                .to_string();
+                                            resp.bytes().await.ok().map(|b| (b.to_vec(), mime))
+                                        }
+                                        _ => None,
+                                    }
+                                };
+
+                            if let Some((raw_vec, mime)) = fetched {
+                                let (bytes, out_mime) = if img_q == "original" && img_f == "original" {
+                                    (raw_vec, mime)
+                                } else {
+                                    let q_c = img_q.clone();
+                                    let f_c = img_f.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        transform_image_bytes(raw_vec, mime, "full", &q_c, &f_c)
+                                    })
+                                    .await
+                                    {
+                                        Ok(pair) => pair,
+                                        Err(_) => continue,
+                                    }
+                                };
+                                let ext = match out_mime.as_str() {
+                                    "image/png" => "png",
+                                    "image/webp" => "webp",
+                                    "image/gif" => "gif",
+                                    _ => "jpg",
+                                };
+                                let fpath = img_dir.join(format!("{:03}.{}", i + 1, ext));
+                                if fs::write(&fpath, &bytes).is_ok() {
+                                    saved.push(fpath.to_string_lossy().to_string());
                                 }
                             }
                             set_task_status(
@@ -1480,7 +1910,7 @@ impl LnkScanState {
                                 &tid,
                                 "running",
                                 10.0 + 85.0 * ((i + 1) as f64 / total as f64),
-                                &format!("Đang tải ảnh {}/{}", i + 1, total),
+                                &format!("Đang lưu ảnh {}/{}", i + 1, total),
                                 None,
                                 None,
                             );
@@ -1488,7 +1918,11 @@ impl LnkScanState {
                         if saved.is_empty() {
                             Err("Không tải được ảnh nào (máy chủ từ chối hoặc ảnh lỗi).".to_string())
                         } else {
-                            let summary = format!("Đã lưu {}/{} ảnh", saved.len(), total);
+                            let summary = if cache_hits > 0 {
+                                format!("Đã lưu {}/{} ảnh ({} từ lấy sẵn)", saved.len(), total, cache_hits)
+                            } else {
+                                format!("Đã lưu {}/{} ảnh", saved.len(), total)
+                            };
                             Ok((vec![img_dir.to_string_lossy().to_string()], summary))
                         }
                     }
@@ -2699,6 +3133,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/lnkscan/apply-region", post(lnk_apply_region))
         .route("/api/lnkscan/domain-rule", delete(lnk_delete_rule))
         .route("/api/lnkscan/export", post(lnk_export))
+        .route("/api/lnkscan/prefetch", post(lnk_prefetch_start))
+        .route("/api/lnkscan/prefetch/status", get(lnk_prefetch_status))
+        .route("/api/lnkscan/prefetch/cancel", post(lnk_prefetch_cancel))
+        .route("/api/lnkscan/cache", delete(lnk_cache_clear))
         .route("/api/lnkscan/tasks", get(lnk_tasks))
         .route("/api/lnkscan/tasks/clear", post(lnk_clear_tasks))
         .route(
@@ -3433,4 +3871,49 @@ async fn lnk_open_folder(
     let is_file = target.is_file();
     let _ = open_in_explorer(&target, is_file);
     Json(json!({ "ok": true, "path": target.to_string_lossy() }))
+}
+
+#[derive(Deserialize)]
+struct PrefetchStartPayload {
+    token: String,
+    #[serde(default)]
+    photo_indices: Option<Vec<usize>>,
+}
+
+#[derive(Deserialize)]
+struct OptionalTokenQuery {
+    #[serde(default)]
+    token: String,
+}
+
+async fn lnk_prefetch_start(
+    State(st): State<AppState>,
+    Json(p): Json<PrefetchStartPayload>,
+) -> Response {
+    match st.lnkscan.start_prefetch(&p.token, p.photo_indices) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+    }
+}
+
+async fn lnk_prefetch_status(
+    State(st): State<AppState>,
+    Query(q): Query<TokenQuery>,
+) -> Json<Value> {
+    Json(st.lnkscan.get_prefetch_status(&q.token))
+}
+
+async fn lnk_prefetch_cancel(
+    State(st): State<AppState>,
+    Json(p): Json<TokenQuery>,
+) -> Json<Value> {
+    Json(st.lnkscan.cancel_prefetch(&p.token))
+}
+
+async fn lnk_cache_clear(
+    State(st): State<AppState>,
+    Query(q): Query<OptionalTokenQuery>,
+) -> Json<Value> {
+    st.lnkscan.clear_token_cache(&q.token);
+    Json(json!({ "ok": true, "token": q.token }))
 }

@@ -66,6 +66,7 @@ export function initLnkScan(_ctx) {
   let settingsLoaded = false;
   let pollTimer = null;
   let authPollTimer = null;
+  let prefetchPollTimer = null;
   let lbSeq = 0;
 
   function getEffectiveImageQuality(item) {
@@ -395,10 +396,24 @@ export function initLnkScan(_ctx) {
           counter.textContent = total ? `${safeIdx + 1} / ${total}${resLabel}` : "0 / 0";
         }
         if (total > 1) {
-          const nextUrl = buildPhotoPreviewUrl(item, (safeIdx + 1) % total);
-          if (nextUrl) {
-            const pre = new Image();
-            pre.src = nextUrl;
+          // Automatic Lightbox lookahead: silently pre-warm +1 and +2 adjacent full-res photos
+          const lookahead = total > 2 ? [1, 2] : [1];
+          for (const offset of lookahead) {
+            const nextIdx = (safeIdx + offset) % total;
+            const nextUrl = buildPhotoPreviewUrl(item, nextIdx);
+            if (nextUrl) {
+              const pre = new Image();
+              pre.src = nextUrl;
+            }
+          }
+        }
+        // Mark current photo as cached on its chip if present
+        if (item.token) {
+          if (!item.prefetch) item.prefetch = { running: false, total, done: 0, failed: 0, cached: [] };
+          if (!item.prefetch.cached.includes(safeIdx)) {
+            item.prefetch.cached.push(safeIdx);
+            item.prefetch.done = Math.max(item.prefetch.done || 0, item.prefetch.cached.length);
+            syncPrefetchItemDom(lb.itemIndex);
           }
         }
       };
@@ -1146,6 +1161,173 @@ export function initLnkScan(_ctx) {
     if (typeof item.visiblePhotoLimit !== "number" || item.visiblePhotoLimit < 40) {
       item.visiblePhotoLimit = 40;
     }
+    if (!item.prefetch) {
+      item.prefetch = { running: false, total: photos.length, done: 0, failed: 0, cached: [] };
+    }
+  }
+
+  function formatPrefetchBtnState(item) {
+    const photos = Array.isArray(item.photo_proxy_urls) ? item.photo_proxy_urls : [];
+    const pf = item.prefetch || { running: false, total: photos.length, done: 0, failed: 0, cached: [] };
+    const selected = Array.isArray(item.selectedPhotoIndices) ? item.selectedPhotoIndices : photos.map((_, i) => i);
+    const cachedSet = new Set(Array.isArray(pf.cached) ? pf.cached : []);
+    const targetTotal = pf.running ? (pf.total || selected.length || photos.length) : (selected.length || photos.length);
+    const cachedInTarget = selected.length
+      ? selected.filter((i) => cachedSet.has(i)).length
+      : cachedSet.size;
+    const isAllCached = targetTotal > 0 && cachedInTarget >= targetTotal;
+
+    if (pf.running) {
+      return {
+        cls: "is-running",
+        label: `Đang lấy ${pf.done || cachedSet.size}/${targetTotal} · Dừng`,
+        pct: targetTotal > 0 ? Math.min(100, Math.round(((pf.done || cachedSet.size) / targetTotal) * 100)) : 0,
+        showBar: true,
+        isAllCached: false,
+      };
+    }
+    if (isAllCached) {
+      return {
+        cls: "is-done",
+        label: `Đã lấy sẵn (${cachedInTarget}/${targetTotal})`,
+        pct: 100,
+        showBar: false,
+        isAllCached: true,
+      };
+    }
+    if (cachedInTarget > 0) {
+      return {
+        cls: "",
+        label: `Lấy sẵn (${cachedInTarget}/${targetTotal})`,
+        pct: targetTotal > 0 ? Math.round((cachedInTarget / targetTotal) * 100) : 0,
+        showBar: true,
+        isAllCached: false,
+      };
+    }
+    return {
+      cls: "",
+      label: "Lấy sẵn",
+      pct: 0,
+      showBar: false,
+      isAllCached: false,
+    };
+  }
+
+  function syncPrefetchItemDom(idx) {
+    const item = state.lnkPreviews[idx];
+    if (!item) return;
+    const sec = document.querySelector(`[data-lnk-img-sec="${idx}"]`);
+    if (!sec) return;
+    const btn = sec.querySelector(`[data-lnk-prefetch="${idx}"]`);
+    const bar = sec.querySelector(`[data-lnk-prefetch-bar="${idx}"]`);
+    const fill = sec.querySelector(`[data-lnk-prefetch-fill="${idx}"]`);
+    const st = formatPrefetchBtnState(item);
+    if (btn) {
+      btn.textContent = st.label;
+      btn.classList.toggle("is-running", st.cls === "is-running");
+      btn.classList.toggle("is-done", st.cls === "is-done");
+    }
+    if (bar && fill) {
+      bar.classList.toggle("hidden", !st.showBar);
+      fill.style.width = `${st.pct}%`;
+    }
+    const cachedSet = new Set(Array.isArray(item.prefetch?.cached) ? item.prefetch.cached : []);
+    sec.querySelectorAll(".lnk-photo-chip[data-photo-idx]").forEach((chip) => {
+      const pIdx = Number(chip.dataset.photoIdx);
+      chip.classList.toggle("is-cached", cachedSet.has(pIdx));
+    });
+  }
+
+  function ensurePrefetchPolling() {
+    if (prefetchPollTimer) return;
+    prefetchPollTimer = setInterval(async () => {
+      const runningIdxs = [];
+      (state.lnkPreviews || []).forEach((it, idx) => {
+        if (it?.token && it?.prefetch?.running) runningIdxs.push(idx);
+      });
+      if (!runningIdxs.length) {
+        clearInterval(prefetchPollTimer);
+        prefetchPollTimer = null;
+        return;
+      }
+      for (const idx of runningIdxs) {
+        const it = state.lnkPreviews[idx];
+        if (!it?.token) continue;
+        try {
+          const st = await reqJson(`/api/lnkscan/prefetch/status?token=${encodeURIComponent(it.token)}`);
+          const wasRunning = !!it.prefetch?.running;
+          it.prefetch = {
+            running: Boolean(st.running),
+            total: Number(st.total || it.photo_count || 0),
+            done: Number(st.done || 0),
+            failed: Number(st.failed || 0),
+            cached: Array.isArray(st.cached_indices) ? st.cached_indices : [],
+          };
+          syncPrefetchItemDom(idx);
+          if (wasRunning && !it.prefetch.running) {
+            toast(`Đã lấy sẵn xong ${it.prefetch.done}/${it.prefetch.total} ảnh gốc.`, "ok");
+          }
+        } catch {}
+      }
+    }, 550);
+  }
+
+  async function togglePrefetchPhotos(idx) {
+    const item = state.lnkPreviews[idx];
+    if (!item || !item.token) return;
+    ensureItemSelection(item);
+    if (item.prefetch.running) {
+      try {
+        const st = await reqJson("/api/lnkscan/prefetch/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: item.token }),
+        });
+        item.prefetch = {
+          running: false,
+          total: Number(st.total || 0),
+          done: Number(st.done || 0),
+          failed: Number(st.failed || 0),
+          cached: Array.isArray(st.cached_indices) ? st.cached_indices : [],
+        };
+        syncPrefetchItemDom(idx);
+        toast(`Đã dừng lấy sẵn (${item.prefetch.done}/${item.prefetch.total} ảnh đã đệm).`, "ok");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      return;
+    }
+
+    const photoIndices = Array.isArray(item.selectedPhotoIndices) && item.selectedPhotoIndices.length > 0
+      ? item.selectedPhotoIndices
+      : (item.photo_proxy_urls || []).map((_, i) => i);
+    if (!photoIndices.length) {
+      toast("Hãy chọn ít nhất 1 ảnh để lấy sẵn.", "err");
+      return;
+    }
+    try {
+      const st = await reqJson("/api/lnkscan/prefetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: item.token, photo_indices: photoIndices }),
+      });
+      item.prefetch = {
+        running: Boolean(st.running),
+        total: Number(st.total || photoIndices.length),
+        done: Number(st.done || 0),
+        failed: Number(st.failed || 0),
+        cached: Array.isArray(st.cached_indices) ? st.cached_indices : [],
+      };
+      syncPrefetchItemDom(idx);
+      if (item.prefetch.running) {
+        ensurePrefetchPolling();
+        toast(`Đang lấy sẵn ${photoIndices.length} ảnh gốc vào bộ đệm đĩa...`, "ok");
+      } else {
+        toast(`Toàn bộ ${item.prefetch.done}/${item.prefetch.total} ảnh gốc đã sẵn sàng.`, "ok");
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    }
   }
 
   function buildVideoSectionHtml(item, idx) {
@@ -1202,10 +1384,17 @@ export function initLnkScan(_ctx) {
     const curImgQual = getEffectiveImageQuality(item);
     const curImgFmt = getEffectiveImageFormat(item);
 
-    const bulkBtns = photos.length > 1
-      ? `<button class="btn btn-ghost btn-xs" type="button" data-lnk-photo-all="${idx}">Chọn tất cả</button>
-         <button class="btn btn-ghost btn-xs" type="button" data-lnk-photo-none="${idx}">Bỏ chọn</button>`
+    const pfSt = formatPrefetchBtnState(item);
+    const cachedSet = new Set(Array.isArray(item.prefetch?.cached) ? item.prefetch.cached : []);
+
+    const prefetchBtn = photos.length > 0 && item.token
+      ? `<button class="btn btn-secondary btn-xs lnk-prefetch-btn ${pfSt.cls}" type="button" data-lnk-prefetch="${idx}" title="Tải trước toàn bộ ảnh gốc vào bộ đệm đĩa để lướt Lightbox &amp; Tải Ảnh tức thì">${esc(pfSt.label)}</button>`
       : "";
+    const bulkBtns = photos.length > 1
+      ? `${prefetchBtn}
+         <button class="btn btn-ghost btn-xs" type="button" data-lnk-photo-all="${idx}">Chọn tất cả</button>
+         <button class="btn btn-ghost btn-xs" type="button" data-lnk-photo-none="${idx}">Bỏ chọn</button>`
+      : prefetchBtn;
 
     const galleryHtml = photos.length
       ? `
@@ -1213,7 +1402,7 @@ export function initLnkScan(_ctx) {
           ${shownPhotos
             .map(
               (pUrl, pIdx) => `
-              <div class="lnk-photo-chip ${selectedSet.has(pIdx) ? "selected" : ""}">
+              <div class="lnk-photo-chip ${selectedSet.has(pIdx) ? "selected" : ""} ${cachedSet.has(pIdx) ? "is-cached" : ""}" data-photo-idx="${pIdx}">
                 <input type="checkbox" class="lnk-photo-chk" data-lnk-photo-chk="${idx}:${pIdx}" ${selectedSet.has(pIdx) ? "checked" : ""} title="Chọn ảnh #${pIdx + 1}" />
                 <img src="${esc(thumbs[pIdx] || pUrl)}" alt="Ảnh ${pIdx + 1}" title="${esc(names[pIdx] || `Ảnh ${pIdx + 1}`)}" loading="lazy" data-lnk-open-photo="${idx}:${pIdx}" />
               </div>`,
@@ -1248,6 +1437,9 @@ export function initLnkScan(_ctx) {
             <button class="btn btn-secondary btn-sm" type="button" data-lnk-view-img="${idx}">Xem ảnh</button>
             <button class="btn btn-primary btn-sm" type="button" data-lnk-dl-img="${idx}">Tải Ảnh (${selectedCount})</button>
           </div>
+        </div>
+        <div class="lnk-prefetch-bar ${pfSt.showBar ? "" : "hidden"}" data-lnk-prefetch-bar="${idx}">
+          <div class="lnk-prefetch-fill" data-lnk-prefetch-fill="${idx}" style="width:${pfSt.pct}%"></div>
         </div>
         ${loginNoteHtml}
         <div class="lnk-img-controls">
@@ -1671,6 +1863,7 @@ export function initLnkScan(_ctx) {
   $("#lnkClearResultsBtn")?.addEventListener("click", () => {
     state.lnkPreviews = [];
     state.lnkSelectedIdx = -1;
+    reqJson("/api/lnkscan/cache", { method: "DELETE" }).catch(() => {});
     renderResults();
   });
 
@@ -1735,10 +1928,20 @@ export function initLnkScan(_ctx) {
     const rm = ev.target.closest("[data-lnk-remove]");
     if (rm) {
       const rIdx = Number(rm.dataset.lnkRemove);
+      const removed = state.lnkPreviews[rIdx];
+      if (removed?.token) {
+        reqJson(`/api/lnkscan/cache?token=${encodeURIComponent(removed.token)}`, { method: "DELETE" }).catch(() => {});
+      }
       state.lnkPreviews.splice(rIdx, 1);
       if (state.lnkSelectedIdx === rIdx) state.lnkSelectedIdx = -1;
       else if (state.lnkSelectedIdx > rIdx) state.lnkSelectedIdx -= 1;
       renderResults();
+      return;
+    }
+
+    const pfBtn = ev.target.closest("[data-lnk-prefetch]");
+    if (pfBtn) {
+      togglePrefetchPhotos(Number(pfBtn.dataset.lnkPrefetch));
       return;
     }
 

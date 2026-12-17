@@ -3101,6 +3101,49 @@ code {
   border: 1px solid rgba(230, 158, 56, 0.42);
 }
 
+.lnk-prefetch-btn.is-running {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(224, 122, 95, 0.12);
+}
+
+.lnk-prefetch-btn.is-done {
+  border-color: rgba(47, 125, 87, 0.42);
+  color: #2f7d57;
+  background: rgba(47, 125, 87, 0.10);
+}
+
+.lnk-prefetch-bar {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.lnk-prefetch-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #2f7d57);
+  transition: width 0.25s ease;
+}
+
+.lnk-photo-chip.is-cached::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #2fa36b;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
 /* Overview URL row card inside "Tất cả" tab */
 .lnk-link-row-card {
   background: var(--bg);

@@ -961,7 +961,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/companion/jobs/{job_id}/cancel", post(comp_cancel_job))
         .route("/api/companion/output-dir", put(comp_output_dir))
         .route("/api/companion/open-output-dir", post(comp_open_output_dir))
-        .route("/api/companion/open-extension-dir", post(comp_open_ext_dir))
         .route("/api/companion/extensions", get(list_exts).post(add_ext))
         .route("/api/companion/extensions/{ext_id}", put(update_ext).delete(delete_ext))
         .route("/api/companion/extensions/{ext_id}/icon", get(ext_icon))
@@ -1099,13 +1098,6 @@ async fn comp_open_output_dir(State(st): State<AppState>) -> Json<Value> {
     let _ = fs::create_dir_all(&p);
     let _ = open_in_explorer(&p, false);
     Json(json!({ "ok": true, "output_dir": p.to_string_lossy() }))
-}
-
-async fn comp_open_ext_dir(State(st): State<AppState>) -> Response {
-    let ext_dir = st.companion.vault_dir.clone();
-    let _ = fs::create_dir_all(&ext_dir);
-    let _ = open_in_explorer(&ext_dir, false);
-    Json(json!({ "ok": true, "extension_dir": ext_dir.to_string_lossy() })).into_response()
 }
 
 async fn list_exts(State(st): State<AppState>) -> Json<Value> {

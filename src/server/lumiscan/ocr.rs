@@ -18,7 +18,6 @@ use ort::value::Tensor;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -130,13 +129,6 @@ impl NativeOcrManager {
             }
         }
         false
-    }
-
-    #[allow(dead_code)]
-    pub fn scan_image_file(&self, path: &Path) -> Result<serde_json::Value, String> {
-        let img = image::open(path)
-            .map_err(|e| format!("Không thể đọc file ảnh {}: {}", path.display(), e))?;
-        self.scan_dynamic_image(&img)
     }
 
     pub fn scan_image_bytes(&self, raw: &[u8]) -> Result<serde_json::Value, String> {

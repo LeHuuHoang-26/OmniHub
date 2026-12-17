@@ -80,12 +80,14 @@ Name: "desktopicon"; Description: "Tạo biểu tượng trên Desktop"; GroupDe
 Name: "autostart"; Description: "Khởi chạy ngầm cùng Windows (chế độ khay hệ thống)"; GroupDescription: "Tùy chọn bổ sung:"; Flags: unchecked
 
 [InstallDelete]
-; Remove legacy bundled extension directory when upgrading from older builds
+; Remove legacy bundled extension directory and portable-only files when upgrading
 Type: filesandordirs; Name: "{app}\extension"
+Type: files; Name: "{app}\HUONG_DAN.txt"
+Type: files; Name: "{app}\modules_static\telegram\icon.ico"
 
 [Files]
-; Core files (excluding OCR offline assets, user data/, and portable-only batch scripts)
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Components: core; Excludes: "data\*,data,bin\onnxruntime.dll,models\viesvtr_v7.onnx,Tao_Shortcut_OmniHub.bat,install_shortcut.ps1,Uninstall_OmniHub.bat,uninstall.ps1"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Core files (excluding OCR offline assets, user data/, and portable-only scripts/readme)
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Components: core; Excludes: "data\*,data,bin\onnxruntime.dll,models\viesvtr_v7.onnx,HUONG_DAN.txt,Tao_Shortcut_OmniHub.bat,install_shortcut.ps1,Uninstall_OmniHub.bat,uninstall.ps1"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Bundled Offline Vietnamese OCR pack (installed when 'ocr' component is checked)
 Source: "{#SourceDir}\bin\onnxruntime.dll"; DestDir: "{app}\bin"; Components: ocr; Flags: ignoreversion
 Source: "{#SourceDir}\models\viesvtr_v7.onnx"; DestDir: "{app}\models"; Components: ocr; Flags: ignoreversion
@@ -237,12 +239,16 @@ begin
     ForceDirectories(AppDir + '\bin');
     ForceDirectories(AppDir + '\models');
 
-    // Extract llama.cpp Vulkan/CPU binaries cleanly into {app}\bin\llama
+    // Extract ONLY llama-server.exe and its required runtime DLLs into {app}\bin\llama
     if NeedLlama and FileExists(TmpDir + '\llama-vulkan-x64.zip') then
     begin
       ForceDirectories(AppDir + '\bin\llama');
       PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "' +
-               'Expand-Archive -LiteralPath ''' + TmpDir + '\llama-vulkan-x64.zip'' -DestinationPath ''' + AppDir + '\bin\llama'' -Force"';
+               '$ex = ''' + TmpDir + '\llama_extract''; ' +
+               'Expand-Archive -LiteralPath ''' + TmpDir + '\llama-vulkan-x64.zip'' -DestinationPath $ex -Force; ' +
+               '$keep = @(''llama-server.exe'',''llama-server-impl.dll'',''llama-common.dll'',''llama.dll'',''mtmd.dll'',''libomp.dll''); ' +
+               'Get-ChildItem -Path $ex -Recurse -File | Where-Object { ($keep -contains $_.Name) -or ($_.Name -like ''ggml*.dll'') } | ForEach-Object { Copy-Item $_.FullName ''' + AppDir + '\bin\llama\'' -Force }; ' +
+               'Remove-Item -Recurse -Force $ex -ErrorAction SilentlyContinue"';
       Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
 

@@ -8,10 +8,10 @@ Phiên bản viết lại hoàn toàn bằng **Rust** (không cần Python, khô
 - **LnkScan**: Quét link HTML/bài viết Markdown/ảnh/video + xử lý đổi độ phân giải/định dạng ảnh (PNG/JPG/WebP) trực tiếp bằng `image` crate.
 - **Telegram Media Downloader**: Kết nối MTProto thuần Rust qua `grammers-client` (tăng tốc AES native tương đương `cryptg`).
 
-## Cách build & đóng gói Portable ZIP
+## Cách build & đóng gói Release (Setup EXE + Portable ZIP)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\packaging\build_release.ps1
 ```
 Tùy chọn:
-- `-IncludeOcrPack`: Đóng gói kèm sẵn `onnxruntime.dll` + `viesvtr_v7.onnx` (bản Full có OCR tiếng Việt sẵn).
-- Mặc định không truyền cờ: xuất bản **Core siêu nhẹ** (~8–15 MB) và bản **Full** nếu có sẵn model.
+- Mặc định: build `omnihub.exe` và đóng gói đồng thời **Core ZIP**, **Full ZIP** (kèm OCR tiếng Việt nếu có sẵn `bin/onnxruntime.dll` + `models/viesvtr_v7.onnx`) và bộ cài gộp **`release\OmniHub-Setup-win64.exe`**.
+- `-SkipCargo` / `-SkipZip` / `-SkipSetup`: bỏ qua từng bước tương ứng khi đóng gói nhanh.

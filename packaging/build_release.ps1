@@ -140,4 +140,9 @@ if (-not $SkipSetup) {
     }
 }
 
+# Clean temporary staging directory after packaging to avoid duplicate disk usage
+if (Test-Path $StageBase) {
+    Remove-Item -Recurse -Force $StageBase -ErrorAction SilentlyContinue
+}
+
 Write-Host "HOAN TAT BUILD OMNIHUB-RUST!" -ForegroundColor Green

@@ -61,7 +61,6 @@ windows-sys = { version = "0.59", features = [
 # Native Rust Telegram MTProto client
 grammers-client = "0.7"
 grammers-session = "0.7"
-grammers-mtsender = "0.7"
 
 [profile.release]
 opt-level = "z"

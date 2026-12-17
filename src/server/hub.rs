@@ -25,7 +25,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/hub/ocr/unload", post(hub_unload_ocr))
         .route("/api/hub/window/show", post(hub_show_window))
         .route("/api/hub/ui/pending-tab", get(hub_pending_tab))
-        .route("/api/hub/ui/register", post(hub_register_ui))
         .route("/api/hub/bot-overlay/config", get(hub_bot_overlay_config))
         .route("/api/hub/bot-overlay", post(hub_bot_overlay))
         .route("/api/hub/logs", get(hub_logs))
@@ -71,7 +70,8 @@ async fn hub_status(State(st): State<AppState>, Query(q): Query<StatusQuery>) ->
     let lnk_jobs = st.lnkscan.active_job_count();
 
     let tg_bytes = get_dir_size_bytes(&p.tg_data_dir.join("thumbs"))
-        + get_dir_size_bytes(&p.tg_data_dir.join("previews"));
+        + get_dir_size_bytes(&p.tg_data_dir.join("previews"))
+        + get_dir_size_bytes(&p.data_dir.join("lnkscan_cache"));
     let lumi_bytes = get_dir_size_bytes(&p.lumi_data_dir);
 
     let mut payload = json!({
@@ -209,7 +209,7 @@ async fn hub_prune_cache(State(st): State<AppState>) -> Json<Value> {
     let dirs = vec![
         p.tg_data_dir.join("thumbs"),
         p.tg_data_dir.join("previews"),
-        p.data_dir.join("fb_thumbs"),
+        p.data_dir.join("lnkscan_cache"),
     ];
     let res = tokio::task::spawn_blocking(move || prune_directory_lru(&dirs, max_mb * 1024 * 1024))
         .await
@@ -246,10 +246,6 @@ async fn hub_show_window(
 async fn hub_pending_tab(State(st): State<AppState>) -> Json<Value> {
     let tab = st.pending_tab.lock().unwrap().take();
     Json(json!({ "tab": tab }))
-}
-
-async fn hub_register_ui() -> Json<Value> {
-    Json(json!({ "ok": true }))
 }
 
 async fn hub_bot_overlay_config(State(st): State<AppState>) -> Json<Value> {

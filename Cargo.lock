@@ -2979,7 +2979,6 @@ dependencies = [
  "futures-util",
  "global-hotkey",
  "grammers-client",
- "grammers-mtsender",
  "grammers-session",
  "image",
  "md5",

@@ -212,6 +212,27 @@ if ($AutoStart) {
     Write-Host "  [OK] AutoStart  : HKCU\...\Run\$RunValName" -ForegroundColor Green
 }
 
+# Cap nhat icon cho shortcut da ghim tren Taskbar (neu co) & lam moi icon cache Windows
+$TaskbarPinDir = Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+if (Test-Path -LiteralPath $TaskbarPinDir) {
+    $wsPin = New-Object -ComObject WScript.Shell
+    Get-ChildItem -LiteralPath $TaskbarPinDir -Filter "*.lnk" -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            $sc = $wsPin.CreateShortcut($_.FullName)
+            if ($sc.TargetPath -and ($sc.TargetPath.ToLowerInvariant() -eq $ExePath.ToLowerInvariant())) {
+                $sc.IconLocation = $IconPath
+                $sc.WorkingDirectory = $InstallDir
+                $sc.Save()
+                Write-Host "  [OK] Cap nhat logo Taskbar pin: $($_.Name)" -ForegroundColor Green
+            }
+        } catch {}
+    }
+}
+$ie4u = Join-Path $env:SystemRoot "System32\ie4uinit.exe"
+if (Test-Path -LiteralPath $ie4u) {
+    Start-Process -FilePath $ie4u -ArgumentList "-show" -WindowStyle Hidden -ErrorAction SilentlyContinue
+}
+
 Write-Host ""
 Write-Host "HOAN TAT TICH HOP WINDOWS CHO $DisplayName!" -ForegroundColor Green
 if (-not $Quiet) {

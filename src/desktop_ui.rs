@@ -6,8 +6,8 @@ use crate::config::load_bot_overlay_config;
 use crate::paths::{paths, APP_NAME, RUN_REG_PATH, RUN_VALUE_NAME};
 use crate::state::{AppState, UiCommand};
 use crate::win_sys::{
-    capture_screen_region_png, is_autostart_enabled, open_in_explorer, parse_hotkey_spec,
-    set_autostart,
+    apply_hwnd_icon, capture_screen_region_png, is_autostart_enabled, open_in_explorer,
+    parse_hotkey_spec, set_autostart, set_windows_app_id,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
@@ -16,16 +16,21 @@ use std::path::PathBuf;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use wry::{WebContext, WebView, WebViewBuilder};
+
+const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/omnihub.png");
+const APP_USER_MODEL_ID: &str = "OmniHub.Desktop.Rust";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
     Ui(UiCommand),
     TrayMenu(String),
+    TrayActivate,
     GlobalHotkey,
 }
 
@@ -71,38 +76,43 @@ const PYWEBVIEW_BRIDGE_JS: &str = r#"
 })();
 "#;
 
-fn load_window_icon() -> Option<tao::window::Icon> {
-    let ico_path = paths().assets_dir.join("omnihub.ico");
-    if let Ok(img) = image::open(&ico_path) {
-        let rgba = img
-            .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
-            .to_rgba8();
-        let (w, h) = rgba.dimensions();
-        if let Ok(icon) = tao::window::Icon::from_rgba(rgba.into_raw(), w, h) {
-            return Some(icon);
-        }
-    }
-    None
+fn load_logo_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let assets = &paths().assets_dir;
+    let img = image::open(assets.join("omnihub.png"))
+        .or_else(|_| image::open(assets.join("omnihub.ico")))
+        .or_else(|_| image::load_from_memory(EMBEDDED_LOGO_PNG))
+        .ok()?;
+    let rgba = img
+        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((rgba.into_raw(), w, h))
+}
+
+fn load_window_icon(size: u32) -> Option<tao::window::Icon> {
+    let (raw, w, h) = load_logo_rgba(size)?;
+    tao::window::Icon::from_rgba(raw, w, h).ok()
 }
 
 fn load_tray_icon() -> Option<Icon> {
     let ico_path = paths().assets_dir.join("omnihub.ico");
-    if let Ok(img) = image::open(&ico_path) {
-        let rgba = img.resize_exact(32, 32, image::imageops::FilterType::Triangle).to_rgba8();
-        let (w, h) = rgba.dimensions();
-        if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), w, h) {
+    // 1. Native Windows .ico loader (multi-resolution crisp at all DPIs)
+    if ico_path.is_file() {
+        if let Ok(icon) = Icon::from_path(&ico_path, Some((32, 32))) {
             return Some(icon);
         }
     }
-    // Fallback solid accent icon if assets/omnihub.ico missing
-    let mut pixels = vec![0u8; 32 * 32 * 4];
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk[0] = 229;
-        chunk[1] = 139;
-        chunk[2] = 115;
-        chunk[3] = 255;
+    // 2. Embedded EXE resource #1 (`1 ICON` from build.rs)
+    if let Ok(icon) = Icon::from_resource(1, Some((32, 32))) {
+        return Some(icon);
     }
-    Icon::from_rgba(pixels, 32, 32).ok()
+    // 3. Embedded PNG logo compiled directly into the binary
+    if let Some((raw, w, h)) = load_logo_rgba(32) {
+        if let Ok(icon) = Icon::from_rgba(raw, w, h) {
+            return Some(icon);
+        }
+    }
+    None
 }
 
 pub fn run_desktop_shell(
@@ -111,6 +121,8 @@ pub fn run_desktop_shell(
     start_minimized: bool,
     initial_tab: Option<String>,
 ) {
+    // Must be called BEFORE creating any windows so Taskbar & pinned Taskbar resolve our logo
+    set_windows_app_id(APP_USER_MODEL_ID);
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -122,10 +134,25 @@ pub fn run_desktop_shell(
         }
     });
 
-    // Forward tray menu clicks
+    // Forward tray menu clicks & tray icon left-click/double-click restore
     let proxy_tray = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         let _ = proxy_tray.send_event(UserEvent::TrayMenu(ev.id.0));
+    }));
+    let proxy_tray_click = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+        | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => {
+            let _ = proxy_tray_click.send_event(UserEvent::TrayActivate);
+        }
+        _ => {}
     }));
 
     // Global hotkey (defaults to saved bot_overlay.json hotkey, e.g. Alt+M)
@@ -190,14 +217,17 @@ pub fn run_desktop_shell(
         p.hub_url()
     };
 
+    let ico_path = p.assets_dir.join("omnihub.ico");
     let main_win = WindowBuilder::new()
         .with_title(APP_NAME)
-        .with_window_icon(load_window_icon())
+        .with_window_icon(load_window_icon(32))
+        .with_taskbar_icon(load_window_icon(64))
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_maximized(true)
         .with_visible(!start_minimized)
         .build(&event_loop)
         .expect("Failed to create main OmniHub window");
+    apply_hwnd_icon(main_win.hwnd(), &ico_path);
 
     *state.ui_visible.lock().unwrap() = !start_minimized;
 
@@ -354,6 +384,12 @@ pub fn run_desktop_shell(
                     }
                 }
             }
+            Event::UserEvent(UserEvent::TrayActivate) => {
+                main_win.set_visible(true);
+                main_win.set_minimized(false);
+                main_win.set_focus();
+                *state.ui_visible.lock().unwrap() = true;
+            }
             Event::UserEvent(UserEvent::TrayMenu(id)) => match id.as_str() {
                 "show" => {
                     main_win.set_visible(true);
@@ -414,11 +450,14 @@ pub fn run_desktop_shell(
                         }
                     } else if let Ok(w) = WindowBuilder::new()
                         .with_title("OmniHub Mini Player")
+                        .with_window_icon(load_window_icon(32))
+                        .with_taskbar_icon(load_window_icon(64))
                         .with_inner_size(LogicalSize::new(360.0, 230.0))
                         .with_always_on_top(true)
                         .with_decorations(false)
                         .build(target)
                     {
+                        apply_hwnd_icon(w.hwnd(), &ico_path);
                         if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_ctx)
                             .with_url(&url)
                             .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
@@ -444,11 +483,14 @@ pub fn run_desktop_shell(
                         }
                     } else if let Ok(w) = WindowBuilder::new()
                         .with_title("OmniHub Quick Chat")
+                        .with_window_icon(load_window_icon(32))
+                        .with_taskbar_icon(load_window_icon(64))
                         .with_inner_size(LogicalSize::new(620.0, 140.0))
                         .with_always_on_top(true)
                         .with_decorations(false)
                         .build(target)
                     {
+                        apply_hwnd_icon(w.hwnd(), &ico_path);
                         if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_ctx)
                             .with_url(&url)
                             .with_initialization_script(PYWEBVIEW_BRIDGE_JS)

@@ -476,3 +476,73 @@ if ($script:saved) {{ Write-Output 'SAVED' }} else {{ Write-Output 'CANCELLED' }
         Ok(None)
     }
 }
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut std::ffi::c_void;
+}
+
+/// Bind an explicit Windows AppUserModelID before creating windows so Taskbar grouping,
+/// pinning ("Pin to taskbar"), and Toast notifications always resolve OmniHub's logo cleanly.
+pub fn set_windows_app_id(app_id: &str) {
+    let wide = to_wide(app_id);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
+/// Apply native multi-size Windows icon (`ICON_BIG` for Taskbar/Alt+Tab + `ICON_SMALL` for titlebar)
+/// directly onto an HWND, preferring the `.ico` file and falling back to embedded EXE resource #1.
+pub fn apply_hwnd_icon(hwnd: isize, ico_path: &Path) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
+        LR_LOADFROMFILE, LR_SHARED, WM_SETICON,
+    };
+    let load_pair = |cx: i32, cy: i32| -> isize {
+        unsafe {
+            if ico_path.is_file() {
+                let wpath = to_wide(&ico_path.to_string_lossy());
+                let h = LoadImageW(
+                    std::ptr::null_mut(),
+                    wpath.as_ptr(),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_LOADFROMFILE,
+                );
+                if !h.is_null() {
+                    return h as isize;
+                }
+            }
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let h = LoadImageW(
+                hmod,
+                1usize as *const u16, // MAKEINTRESOURCEW(1) from build.rs `1 ICON`
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_SHARED | LR_DEFAULTSIZE,
+            );
+            h as isize
+        }
+    };
+
+    let big = load_pair(48, 48);
+    let small = load_pair(16, 16);
+    unsafe {
+        if big != 0 {
+            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, big);
+        }
+        if small != 0 {
+            SendMessageW(hwnd as _, WM_SETICON, ICON_SMALL as usize, small);
+        }
+    }
+}

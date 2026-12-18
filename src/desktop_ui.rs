@@ -2,9 +2,9 @@
 //! Zero .NET CLR / zero pythonnet: embeds WebView2 natively inside the single Rust binary and
 //! injects a `window.pywebview.api` compatible JS bridge so all existing `web/js/*.js` works unchanged.
 
-use crate::config::load_bot_overlay_config;
+use crate::config::{load_bot_overlay_config, save_bot_overlay_config};
 use crate::paths::{paths, APP_NAME, RUN_REG_PATH, RUN_VALUE_NAME};
-use crate::state::{AppState, UiCommand};
+use crate::state::{AppState, OverlayWindowKind, UiCommand};
 use crate::win_sys::{
     apply_hwnd_icon, capture_screen_region_png, is_autostart_enabled, open_in_explorer,
     parse_hotkey_spec, set_autostart, set_windows_app_id,
@@ -12,10 +12,15 @@ use crate::win_sys::{
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
 use serde_json::Value;
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use tao::dpi::LogicalSize;
+use std::rc::Rc;
+use std::time::Duration;
+use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -52,29 +57,403 @@ const PYWEBVIEW_BRIDGE_JS: &str = r#"
       window.ipc.postMessage(JSON.stringify({ id, method, args: args || {} }));
     });
   }
-  window.pywebview = {
-    api: {
-      pick_folder: (initDir) => callNative('pick_folder', { init_dir: initDir || '' }),
-      pick_files: (arg1, arg2) => {
-        if (typeof arg1 === 'boolean') {
-          const flt = Array.isArray(arg2) ? arg2.join(' ') : String(arg2 || '');
-          const kind = flt.toLowerCase().includes('txt') ? 'cookies' : 'all';
-          return callNative('pick_files', { kind, multiple: arg1 });
-        }
-        return callNative('pick_files', { kind: arg1 || 'all', multiple: Boolean(arg2) });
-      },
-      save_text_file: (content, suggested, filter) => callNative('save_text_file', { content: String(content || ''), suggested: suggested || 'export.txt', filter: filter || '' }),
-      save_binary_base64: (dataUrl, suggested, filter) => callNative('save_binary_base64', { data_url: String(dataUrl || ''), suggested: suggested || 'export.png', filter: filter || '' }),
-      capture_screen_region: () => callNative('capture_screen_region', {}),
-      open_path: (p, select) => callNative('open_path', { path: p || '', select: Boolean(select) }),
-      minimize_to_tray: () => callNative('minimize_to_tray', {}),
-      close_chat: () => callNative('hide_chat', {}),
-      hide_mini: () => callNative('hide_mini', {}),
-    }
+  const api = {
+    pick_folder: (initDir) => callNative('pick_folder', { init_dir: initDir || '' }),
+    pick_files: (arg1, arg2) => {
+      if (typeof arg1 === 'boolean') {
+        const flt = Array.isArray(arg2) ? arg2.join(' ') : String(arg2 || '');
+        const kind = flt.toLowerCase().includes('txt') ? 'cookies' : 'all';
+        return callNative('pick_files', { kind, multiple: arg1 });
+      }
+      return callNative('pick_files', { kind: arg1 || 'all', multiple: Boolean(arg2) });
+    },
+    save_text_file: (content, suggested, filter) => callNative('save_text_file', { content: String(content || ''), suggested: suggested || 'export.txt', filter: filter || '' }),
+    save_binary_base64: (dataUrl, suggested, filter) => callNative('save_binary_base64', { data_url: String(dataUrl || ''), suggested: suggested || 'export.png', filter: filter || '' }),
+    capture_screen_region: () => callNative('capture_screen_region', {}),
+    open_path: (p, select) => callNative('open_path', { path: p || '', select: Boolean(select) }),
+    minimize_to_tray: () => callNative('minimize_to_tray', {}),
+    show_main_window: (tab) => callNative('show_main_window', { tab: tab || '' }),
+    show_mini_player: (url) => callNative('show_mini_player', { url: url || '' }),
+    hide_mini: () => callNative('hide_mini', {}),
+    hide_mini_player: () => callNative('hide_mini', {}),
+    close_chat: () => callNative('hide_chat', {}),
+    hide_quick_chat: () => callNative('hide_chat', {}),
+    resize_quick_chat: (height) => callNative('resize_quick_chat', { height: Number(height || 160) }),
+    set_bot_bg_mode: (bg_mode, mini_url) => callNative('set_bot_bg_mode', { bg_mode: bg_mode || 'mini', url: mini_url || '' }),
+    sync_mini_if_hidden: (url) => callNative('sync_mini_if_hidden', { url: url || '' }),
   };
+  window.pywebview = { api };
+  document.addEventListener('mousedown', function(e) {
+    if (e.button !== 0) return;
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest('button,a,input,select,textarea,label,[role="button"],.no-drag')) return;
+    if (t.closest('.pywebview-drag-region')) {
+      e.preventDefault();
+      callNative('drag_window', {});
+    }
+  });
   window.dispatchEvent(new Event('pywebviewready'));
 })();
 "#;
+
+fn parse_local_http_url(url: &str) -> Option<(SocketAddr, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (host_port, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let addr: SocketAddr = host_port.parse().ok()?;
+    if !addr.ip().is_loopback() {
+        return None;
+    }
+    Some((addr, path_part.to_string()))
+}
+
+/// Non-blocking localhost probe to avoid flashing Mini-Player when no media track is loaded.
+fn query_bot_has_active_track(state_api_url: &str) -> bool {
+    let Some((addr, path_q)) = parse_local_http_url(state_api_url) else {
+        return true;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let req = format!(
+        "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        path_q, addr
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut raw = String::new();
+    let _ = stream.take(16384).read_to_string(&mut raw);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        return !v["current_track"].is_null() || v["playing"].as_bool().unwrap_or(false);
+    }
+    false
+}
+
+fn maybe_show_mini_when_hidden(state: &AppState, proxy: &EventLoopProxy<UserEvent>) {
+    if load_bot_overlay_config().bg_mode != "mini" {
+        return;
+    }
+    let Some(bot) = state.bots.get_active_ui_bot(None) else {
+        return;
+    };
+    let Some(mini_url) = bot["ui"]["mini_url"].as_str().map(str::to_string) else {
+        return;
+    };
+    let state_api = bot["ui"]["state_api"].as_str().map(str::to_string);
+    let proxy_bg = proxy.clone();
+    std::thread::spawn(move || {
+        let should_open = state_api
+            .as_deref()
+            .map(query_bot_has_active_track)
+            .unwrap_or(true);
+        if should_open {
+            let _ = proxy_bg.send_event(UserEvent::Ui(UiCommand::SyncMiniIfHidden {
+                url: mini_url,
+            }));
+        }
+    });
+}
+
+fn dispatch_ipc_message(
+    body: &str,
+    role: OverlayWindowKind,
+    state: &AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+    wv_cell: &Rc<RefCell<Option<WebView>>>,
+) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return;
+    };
+    let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+    let args = v.get("args").cloned().unwrap_or(Value::Null);
+
+    let reply: Result<Value, String> = match method {
+        "pick_folder" => {
+            let mut dlg = rfd::FileDialog::new();
+            if let Some(init) = args.get("init_dir").and_then(|x| x.as_str()) {
+                if !init.is_empty() && std::path::Path::new(init).is_dir() {
+                    dlg = dlg.set_directory(init);
+                }
+            }
+            Ok(dlg
+                .pick_folder()
+                .map(|p| Value::String(p.to_string_lossy().to_string()))
+                .unwrap_or(Value::Null))
+        }
+        "pick_files" => {
+            let kind = args.get("kind").and_then(|x| x.as_str()).unwrap_or("all");
+            let multi = args.get("multiple").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut dlg = rfd::FileDialog::new();
+            dlg = match kind {
+                "images" => dlg.add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                "excel" => dlg.add_filter("Excel / CSV", &["xlsx", "xlsm", "xls", "csv"]),
+                "cookies" => dlg.add_filter("Cookies", &["txt"]),
+                "bot" => dlg.add_filter("Bot / Script", &["exe", "py", "pyw", "bat", "cmd", "ps1", "js"]),
+                _ => dlg,
+            };
+            let picked = if multi {
+                dlg.pick_files().unwrap_or_default()
+            } else {
+                dlg.pick_file().into_iter().collect()
+            };
+            let list: Vec<Value> = picked
+                .into_iter()
+                .map(|p| Value::String(p.to_string_lossy().to_string()))
+                .collect();
+            Ok(Value::Array(list))
+        }
+        "save_text_file" => {
+            let content = args.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            let suggested = args.get("suggested").and_then(|x| x.as_str()).unwrap_or("export.txt");
+            if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
+                match std::fs::write(&path, content.as_bytes()) {
+                    Ok(()) => Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() })),
+                    Err(e) => Err(format!("Không lưu được file: {}", e)),
+                }
+            } else {
+                Ok(serde_json::json!({ "ok": false, "cancelled": true }))
+            }
+        }
+        "save_binary_base64" => {
+            let data_url = args.get("data_url").and_then(|x| x.as_str()).unwrap_or("");
+            let suggested = args.get("suggested").and_then(|x| x.as_str()).unwrap_or("export.png");
+            let b64 = data_url.split_once(',').map(|(_, b)| b).unwrap_or(data_url);
+            use base64::Engine;
+            match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                Ok(bytes) => {
+                    if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
+                        match std::fs::write(&path, &bytes) {
+                            Ok(()) => Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() })),
+                            Err(e) => Err(format!("Không lưu được file: {}", e)),
+                        }
+                    } else {
+                        Ok(serde_json::json!({ "ok": false, "cancelled": true }))
+                    }
+                }
+                Err(e) => Err(format!("Dữ liệu base64 không hợp lệ: {}", e)),
+            }
+        }
+        "capture_screen_region" => match capture_screen_region_png() {
+            Ok(Some(p)) => Ok(serde_json::json!({ "ok": true, "path": p.to_string_lossy() })),
+            Ok(None) => Ok(serde_json::json!({ "ok": false, "cancelled": true })),
+            Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
+        },
+        "open_path" => {
+            let path = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let sel = args.get("select").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !path.is_empty() {
+                let _ = open_in_explorer(&PathBuf::from(path), sel);
+            }
+            Ok(Value::Bool(true))
+        }
+        "show_main_window" => {
+            let tab = args
+                .get("tab")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let _ = proxy.send_event(UserEvent::Ui(UiCommand::ShowMain(tab)));
+            Ok(Value::Bool(true))
+        }
+        "minimize_to_tray" => {
+            let _ = proxy.send_event(UserEvent::Ui(UiCommand::MinimizeToTray));
+            Ok(Value::Bool(true))
+        }
+        "show_mini_player" => {
+            let arg_url = args
+                .get("url")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let target_url = arg_url.or_else(|| {
+                state
+                    .bots
+                    .get_active_ui_bot(None)
+                    .and_then(|b| b["ui"]["mini_url"].as_str().map(str::to_string))
+            });
+            if let Some(url) = target_url {
+                let _ = proxy.send_event(UserEvent::Ui(UiCommand::ToggleMini {
+                    url,
+                    show_only: true,
+                }));
+                Ok(Value::Bool(true))
+            } else {
+                Ok(Value::Bool(false))
+            }
+        }
+        "hide_mini" | "hide_mini_player" => {
+            let _ = proxy.send_event(UserEvent::Ui(UiCommand::HideMini));
+            Ok(Value::Bool(true))
+        }
+        "sync_mini_if_hidden" => {
+            let arg_url = args
+                .get("url")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let target_url = arg_url.or_else(|| {
+                state
+                    .bots
+                    .get_active_ui_bot(None)
+                    .and_then(|b| b["ui"]["mini_url"].as_str().map(str::to_string))
+            });
+            if let Some(url) = target_url {
+                let _ = proxy.send_event(UserEvent::Ui(UiCommand::SyncMiniIfHidden { url }));
+            }
+            Ok(Value::Bool(true))
+        }
+        "hide_chat" | "hide_quick_chat" => {
+            let _ = proxy.send_event(UserEvent::Ui(UiCommand::HideChat));
+            Ok(Value::Bool(true))
+        }
+        "resize_quick_chat" => {
+            let h = args
+                .get("height")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(160.0)
+                .round() as u32;
+            let _ = proxy.send_event(UserEvent::Ui(UiCommand::ResizeChat(h.clamp(120, 560))));
+            Ok(Value::Bool(true))
+        }
+        "set_bot_bg_mode" => {
+            let mode = args.get("bg_mode").and_then(|x| x.as_str()).map(str::trim);
+            let _ = save_bot_overlay_config(mode, None);
+            Ok(Value::Bool(true))
+        }
+        "drag_window" => {
+            let _ = proxy.send_event(UserEvent::Ui(UiCommand::DragWindow(role)));
+            Ok(Value::Bool(true))
+        }
+        _ => Ok(Value::Null),
+    };
+
+    if let Some(ref wv) = *wv_cell.borrow() {
+        let js = match reply {
+            Ok(val) => format!(
+                "window.__omniRustResolve({}, true, {});",
+                id,
+                serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())
+            ),
+            Err(e) => format!(
+                "window.__omniRustResolve({}, false, {});",
+                id,
+                serde_json::to_string(&e).unwrap_or_else(|_| "\"error\"".to_string())
+            ),
+        };
+        let _ = wv.evaluate_script(&js);
+    }
+}
+
+struct OverlaySlot {
+    window: Window,
+    webview_cell: Rc<RefCell<Option<WebView>>>,
+    loaded_url: String,
+}
+
+fn compute_overlay_pos(anchor: &Window, w: f64, h: f64, corner: &str) -> Option<LogicalPosition<f64>> {
+    let mon = anchor.current_monitor().or_else(|| anchor.available_monitors().next())?;
+    let sf = mon.scale_factor();
+    let mon_sz = mon.size().to_logical::<f64>(sf);
+    let mon_pos = mon.position().to_logical::<f64>(sf);
+    let (x, y) = match corner {
+        "bottom-right" => (
+            mon_pos.x + (mon_sz.width - w - 24.0).max(16.0),
+            mon_pos.y + (mon_sz.height - h - 68.0).max(16.0),
+        ),
+        _ => (
+            mon_pos.x + ((mon_sz.width - w) * 0.5).max(16.0),
+            mon_pos.y + 84.0,
+        ),
+    };
+    Some(LogicalPosition::new(x, y))
+}
+
+fn spawn_overlay_slot(
+    target: &EventLoopWindowTarget<UserEvent>,
+    web_ctx: &mut WebContext,
+    anchor: &Window,
+    role: OverlayWindowKind,
+    title: &str,
+    width: f64,
+    height: f64,
+    corner: &str,
+    url: &str,
+    ico_path: &std::path::Path,
+    state: &AppState,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Option<OverlaySlot> {
+    let mut wb = WindowBuilder::new()
+        .with_title(title)
+        .with_window_icon(load_window_icon(32))
+        .with_taskbar_icon(load_window_icon(64))
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_always_on_top(true)
+        .with_decorations(false);
+    if let Some(pos) = compute_overlay_pos(anchor, width, height, corner) {
+        wb = wb.with_position(pos);
+    }
+    let w = wb.build(target).ok()?;
+    apply_hwnd_icon(w.hwnd(), ico_path);
+
+    let cell: Rc<RefCell<Option<WebView>>> = Rc::new(RefCell::new(None));
+    let cell_ipc = cell.clone();
+    let st_ipc = state.clone();
+    let px_ipc = proxy.clone();
+
+    let wv = WebViewBuilder::with_web_context(web_ctx)
+        .with_url(url)
+        .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
+        .with_ipc_handler(move |req| {
+            dispatch_ipc_message(req.body(), role, &st_ipc, &px_ipc, &cell_ipc);
+        })
+        .build(&w)
+        .ok()?;
+    *cell.borrow_mut() = Some(wv);
+
+    Some(OverlaySlot {
+        window: w,
+        webview_cell: cell,
+        loaded_url: url.to_string(),
+    })
+}
+
+fn restore_main_window(
+    main_win: &Window,
+    main_wv_cell: &Rc<RefCell<Option<WebView>>>,
+    mini_slot: &Option<OverlaySlot>,
+    state: &AppState,
+    tab: Option<String>,
+) {
+    if let Some(ref m) = mini_slot {
+        m.window.set_visible(false);
+    }
+    if let Some(ref t) = tab {
+        *state.pending_tab.lock().unwrap() = Some(t.clone());
+    }
+    main_win.set_visible(true);
+    main_win.set_minimized(false);
+    main_win.set_focus();
+    *state.ui_visible.lock().unwrap() = true;
+    if let Some(ref t) = tab {
+        if let Some(ref wv) = *main_wv_cell.borrow() {
+            let safe_tab = serde_json::to_string(t).unwrap_or_else(|_| "\"lumiscan\"".to_string());
+            let _ = wv.evaluate_script(&format!(
+                "window.dispatchEvent(new CustomEvent('omnihub-switch-tab', {{detail: {}}}));",
+                safe_tab
+            ));
+        }
+    }
+}
 
 fn load_logo_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
     let assets = &paths().assets_dir;
@@ -231,134 +610,31 @@ pub fn run_desktop_shell(
 
     *state.ui_visible.lock().unwrap() = !start_minimized;
 
-    let ipc_proxy = proxy.clone();
-    let main_webview_cell: std::rc::Rc<std::cell::RefCell<Option<WebView>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let main_webview_cell: Rc<RefCell<Option<WebView>>> = Rc::new(RefCell::new(None));
     let wv_for_ipc = main_webview_cell.clone();
+    let ipc_proxy = proxy.clone();
+    let ipc_state = state.clone();
 
     let main_wv = WebViewBuilder::with_web_context(&mut web_ctx)
         .with_url(&main_url)
         .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
         .with_ipc_handler(move |req| {
-            let body = req.body().to_string();
-            let Ok(v) = serde_json::from_str::<Value>(&body) else { return; };
-            let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-            let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
-            let args = v.get("args").cloned().unwrap_or(Value::Null);
-
-            let reply: Result<Value, String> = match method {
-                "pick_folder" => {
-                    let mut dlg = rfd::FileDialog::new();
-                    if let Some(init) = args.get("init_dir").and_then(|x| x.as_str()) {
-                        if !init.is_empty() && std::path::Path::new(init).is_dir() {
-                            dlg = dlg.set_directory(init);
-                        }
-                    }
-                    Ok(dlg
-                        .pick_folder()
-                        .map(|p| Value::String(p.to_string_lossy().to_string()))
-                        .unwrap_or(Value::Null))
-                }
-                "pick_files" => {
-                    let kind = args.get("kind").and_then(|x| x.as_str()).unwrap_or("all");
-                    let multi = args.get("multiple").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let mut dlg = rfd::FileDialog::new();
-                    dlg = match kind {
-                        "images" => dlg.add_filter("Hình ảnh", &["png", "jpg", "jpeg", "webp", "bmp"]),
-                        "excel" => dlg.add_filter("Excel / CSV", &["xlsx", "xlsm", "xls", "csv"]),
-                        "cookies" => dlg.add_filter("Cookies", &["txt"]),
-                        "bot" => dlg.add_filter("Bot / Script", &["exe", "py", "pyw", "bat", "cmd", "ps1", "js"]),
-                        _ => dlg,
-                    };
-                    let picked = if multi {
-                        dlg.pick_files().unwrap_or_default()
-                    } else {
-                        dlg.pick_file().into_iter().collect()
-                    };
-                    let list: Vec<Value> = picked
-                        .into_iter()
-                        .map(|p| Value::String(p.to_string_lossy().to_string()))
-                        .collect();
-                    Ok(Value::Array(list))
-                }
-                "save_text_file" => {
-                    let content = args.get("content").and_then(|x| x.as_str()).unwrap_or("");
-                    let suggested = args.get("suggested").and_then(|x| x.as_str()).unwrap_or("export.txt");
-                    if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
-                        match std::fs::write(&path, content.as_bytes()) {
-                            Ok(()) => Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() })),
-                            Err(e) => Err(format!("Không lưu được file: {}", e)),
-                        }
-                    } else {
-                        Ok(serde_json::json!({ "ok": false, "cancelled": true }))
-                    }
-                }
-                "save_binary_base64" => {
-                    let data_url = args.get("data_url").and_then(|x| x.as_str()).unwrap_or("");
-                    let suggested = args.get("suggested").and_then(|x| x.as_str()).unwrap_or("export.png");
-                    let b64 = data_url.split_once(',').map(|(_, b)| b).unwrap_or(data_url);
-                    use base64::Engine;
-                    match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                        Ok(bytes) => {
-                            if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
-                                match std::fs::write(&path, &bytes) {
-                                    Ok(()) => Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() })),
-                                    Err(e) => Err(format!("Không lưu được file: {}", e)),
-                                }
-                            } else {
-                                Ok(serde_json::json!({ "ok": false, "cancelled": true }))
-                            }
-                        }
-                        Err(e) => Err(format!("Dữ liệu base64 không hợp lệ: {}", e)),
-                    }
-                }
-                "capture_screen_region" => match capture_screen_region_png() {
-                    Ok(Some(p)) => Ok(serde_json::json!({ "ok": true, "path": p.to_string_lossy() })),
-                    Ok(None) => Ok(serde_json::json!({ "ok": false, "cancelled": true })),
-                    Err(e) => Ok(serde_json::json!({ "ok": false, "error": e })),
-                },
-                "open_path" => {
-                    let path = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
-                    let sel = args.get("select").and_then(|x| x.as_bool()).unwrap_or(false);
-                    if !path.is_empty() {
-                        let _ = open_in_explorer(&PathBuf::from(path), sel);
-                    }
-                    Ok(Value::Bool(true))
-                }
-                "hide_chat" => {
-                    let _ = ipc_proxy.send_event(UserEvent::Ui(UiCommand::HideChat));
-                    Ok(Value::Bool(true))
-                }
-                "hide_mini" => {
-                    let _ = ipc_proxy.send_event(UserEvent::Ui(UiCommand::HideMini));
-                    Ok(Value::Bool(true))
-                }
-                _ => Ok(Value::Null),
-            };
-
-            if let Some(ref wv) = *wv_for_ipc.borrow() {
-                let js = match reply {
-                    Ok(val) => format!(
-                        "window.__omniRustResolve({}, true, {});",
-                        id,
-                        serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())
-                    ),
-                    Err(e) => format!(
-                        "window.__omniRustResolve({}, false, {});",
-                        id,
-                        serde_json::to_string(&e).unwrap_or_else(|_| "\"error\"".to_string())
-                    ),
-                };
-                let _ = wv.evaluate_script(&js);
-            }
+            dispatch_ipc_message(
+                req.body(),
+                OverlayWindowKind::Main,
+                &ipc_state,
+                &ipc_proxy,
+                &wv_for_ipc,
+            );
         })
         .build(&main_win)
         .expect("Failed to initialize Edge WebView2 (ensure WebView2 Runtime is installed)");
 
     *main_webview_cell.borrow_mut() = Some(main_wv);
 
-    let mut mini_win: Option<(Window, WebView)> = None;
-    let mut chat_win: Option<(Window, WebView)> = None;
+    let mut mini_slot: Option<OverlaySlot> = None;
+    let mut chat_slot: Option<OverlaySlot> = None;
+    let mut main_was_minimized = start_minimized;
     let main_id = main_win.id();
 
     event_loop.run(move |event, target, control_flow| {
@@ -374,40 +650,48 @@ pub fn run_desktop_shell(
                     // Hide to System Tray cleanly instead of exiting
                     main_win.set_visible(false);
                     *state.ui_visible.lock().unwrap() = false;
-                } else if mini_win.as_ref().map(|(w, _)| w.id()) == Some(window_id) {
-                    if let Some((w, _)) = mini_win.as_ref() {
-                        w.set_visible(false);
+                    maybe_show_mini_when_hidden(&state, &proxy);
+                } else if mini_slot.as_ref().map(|s| s.window.id()) == Some(window_id) {
+                    if let Some(ref s) = mini_slot {
+                        s.window.set_visible(false);
                     }
-                } else if chat_win.as_ref().map(|(w, _)| w.id()) == Some(window_id) {
-                    if let Some((w, _)) = chat_win.as_ref() {
-                        w.set_visible(false);
+                } else if chat_slot.as_ref().map(|s| s.window.id()) == Some(window_id) {
+                    if let Some(ref s) = chat_slot {
+                        s.window.set_visible(false);
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } if window_id == main_id => {
+                let is_min = main_win.is_minimized();
+                if is_min && !main_was_minimized {
+                    main_was_minimized = true;
+                    *state.ui_visible.lock().unwrap() = false;
+                    maybe_show_mini_when_hidden(&state, &proxy);
+                } else if !is_min && main_was_minimized && main_win.is_visible() {
+                    main_was_minimized = false;
+                    *state.ui_visible.lock().unwrap() = true;
+                    if let Some(ref s) = mini_slot {
+                        s.window.set_visible(false);
                     }
                 }
             }
             Event::UserEvent(UserEvent::TrayActivate) => {
-                main_win.set_visible(true);
-                main_win.set_minimized(false);
-                main_win.set_focus();
-                *state.ui_visible.lock().unwrap() = true;
+                main_was_minimized = false;
+                restore_main_window(&main_win, &main_webview_cell, &mini_slot, &state, None);
             }
             Event::UserEvent(UserEvent::TrayMenu(id)) => match id.as_str() {
                 "show" => {
-                    main_win.set_visible(true);
-                    main_win.set_focus();
-                    *state.ui_visible.lock().unwrap() = true;
+                    main_was_minimized = false;
+                    restore_main_window(&main_win, &main_webview_cell, &mini_slot, &state, None);
                 }
                 "tab_lumiscan" | "tab_telegram" | "tab_lnkscan" | "tab_bot" => {
-                    let tab = id.strip_prefix("tab_").unwrap_or("lumiscan");
-                    *state.pending_tab.lock().unwrap() = Some(tab.to_string());
-                    main_win.set_visible(true);
-                    main_win.set_focus();
-                    *state.ui_visible.lock().unwrap() = true;
-                    if let Some(ref wv) = *main_webview_cell.borrow() {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.dispatchEvent(new CustomEvent('omnihub-switch-tab', {{detail: '{}'}}));",
-                            tab
-                        ));
-                    }
+                    let tab = id.strip_prefix("tab_").unwrap_or("lumiscan").to_string();
+                    main_was_minimized = false;
+                    restore_main_window(&main_win, &main_webview_cell, &mini_slot, &state, Some(tab));
                 }
                 "autostart" => {
                     let cur = is_autostart_enabled(RUN_REG_PATH, RUN_VALUE_NAME);
@@ -432,79 +716,115 @@ pub fn run_desktop_shell(
             }
             Event::UserEvent(UserEvent::Ui(cmd)) => match cmd {
                 UiCommand::ShowMain(tab) => {
-                    if let Some(t) = tab {
-                        *state.pending_tab.lock().unwrap() = Some(t);
-                    }
-                    main_win.set_visible(true);
-                    main_win.set_focus();
-                    *state.ui_visible.lock().unwrap() = true;
+                    main_was_minimized = false;
+                    restore_main_window(&main_win, &main_webview_cell, &mini_slot, &state, tab);
+                }
+                UiCommand::MinimizeToTray => {
+                    main_win.set_visible(false);
+                    *state.ui_visible.lock().unwrap() = false;
+                    maybe_show_mini_when_hidden(&state, &proxy);
                 }
                 UiCommand::ToggleMini { url, show_only } => {
-                    if let Some((ref w, ref wv)) = mini_win {
-                        if w.is_visible() && !show_only {
-                            w.set_visible(false);
+                    if let Some(ref mut slot) = mini_slot {
+                        if slot.window.is_visible() && !show_only {
+                            slot.window.set_visible(false);
                         } else {
-                            let _ = wv.load_url(&url);
-                            w.set_visible(true);
-                            w.set_focus();
+                            if slot.loaded_url != url {
+                                if let Some(ref wv) = *slot.webview_cell.borrow() {
+                                    let _ = wv.load_url(&url);
+                                }
+                                slot.loaded_url = url;
+                            }
+                            slot.window.set_visible(true);
+                            slot.window.set_focus();
                         }
-                    } else if let Ok(w) = WindowBuilder::new()
-                        .with_title("OmniHub Mini Player")
-                        .with_window_icon(load_window_icon(32))
-                        .with_taskbar_icon(load_window_icon(64))
-                        .with_inner_size(LogicalSize::new(360.0, 230.0))
-                        .with_always_on_top(true)
-                        .with_decorations(false)
-                        .build(target)
-                    {
-                        apply_hwnd_icon(w.hwnd(), &ico_path);
-                        if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_ctx)
-                            .with_url(&url)
-                            .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
-                            .build(&w)
-                        {
-                            mini_win = Some((w, wv));
-                        }
+                    } else {
+                        mini_slot = spawn_overlay_slot(
+                            target,
+                            &mut web_ctx,
+                            &main_win,
+                            OverlayWindowKind::Mini,
+                            "OmniHub Mini Player",
+                            360.0,
+                            230.0,
+                            "bottom-right",
+                            &url,
+                            &ico_path,
+                            &state,
+                            &proxy,
+                        );
+                    }
+                }
+                UiCommand::SyncMiniIfHidden { url } => {
+                    let hidden = !main_win.is_visible() || main_win.is_minimized();
+                    if hidden && load_bot_overlay_config().bg_mode == "mini" {
+                        let _ = proxy.send_event(UserEvent::Ui(UiCommand::ToggleMini {
+                            url,
+                            show_only: true,
+                        }));
                     }
                 }
                 UiCommand::HideMini => {
-                    if let Some((ref w, _)) = mini_win {
-                        w.set_visible(false);
+                    if let Some(ref slot) = mini_slot {
+                        slot.window.set_visible(false);
                     }
                 }
                 UiCommand::ToggleChat { url, show_only } => {
-                    if let Some((ref w, ref wv)) = chat_win {
-                        if w.is_visible() && !show_only {
-                            w.set_visible(false);
+                    if let Some(ref mut slot) = chat_slot {
+                        if slot.window.is_visible() && !show_only {
+                            slot.window.set_visible(false);
                         } else {
-                            let _ = wv.load_url(&url);
-                            w.set_visible(true);
-                            w.set_focus();
+                            if slot.loaded_url != url {
+                                if let Some(ref wv) = *slot.webview_cell.borrow() {
+                                    let _ = wv.load_url(&url);
+                                }
+                                slot.loaded_url = url;
+                            }
+                            slot.window.set_visible(true);
+                            slot.window.set_focus();
                         }
-                    } else if let Ok(w) = WindowBuilder::new()
-                        .with_title("OmniHub Quick Chat")
-                        .with_window_icon(load_window_icon(32))
-                        .with_taskbar_icon(load_window_icon(64))
-                        .with_inner_size(LogicalSize::new(620.0, 140.0))
-                        .with_always_on_top(true)
-                        .with_decorations(false)
-                        .build(target)
-                    {
-                        apply_hwnd_icon(w.hwnd(), &ico_path);
-                        if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_ctx)
-                            .with_url(&url)
-                            .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
-                            .build(&w)
-                        {
-                            chat_win = Some((w, wv));
-                        }
+                    } else {
+                        chat_slot = spawn_overlay_slot(
+                            target,
+                            &mut web_ctx,
+                            &main_win,
+                            OverlayWindowKind::Chat,
+                            "OmniHub Quick Chat",
+                            620.0,
+                            140.0,
+                            "top-center",
+                            &url,
+                            &ico_path,
+                            &state,
+                            &proxy,
+                        );
                     }
                 }
                 UiCommand::HideChat => {
-                    if let Some((ref w, _)) = chat_win {
-                        w.set_visible(false);
+                    if let Some(ref slot) = chat_slot {
+                        slot.window.set_visible(false);
                     }
                 }
+                UiCommand::ResizeChat(h) => {
+                    if let Some(ref slot) = chat_slot {
+                        slot.window.set_inner_size(LogicalSize::new(620.0, h as f64));
+                    }
+                }
+                UiCommand::DragWindow(kind) => match kind {
+                    OverlayWindowKind::Main => {
+                        let _ = main_win.drag_window();
+                    }
+                    OverlayWindowKind::Mini => {
+                        if let Some(ref slot) = mini_slot {
+                            let _ = slot.window.drag_window();
+                        }
+                    }
+                    OverlayWindowKind::Chat => {
+                        if let Some(ref slot) = chat_slot {
+                            let _ = slot.window.drag_window();
+                        }
+                    }
+                },
                 UiCommand::UpdateHotkey(spec) => {
                     if let (Some(ref mgr), Some(new_hk)) = (&hotkey_mgr, build_hotkey_from_spec(&spec)) {
                         if let Some(old_hk) = current_hotkey.take() {

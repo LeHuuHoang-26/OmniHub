@@ -313,6 +313,7 @@ async fn hub_bot_overlay(
             })
         }
         "hide_chat" => st.send_ui_cmd(UiCommand::HideChat),
+        "show_main" => st.send_ui_cmd(UiCommand::ShowMain(Some("bot".to_string()))),
         _ => true,
     };
 

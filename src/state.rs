@@ -16,14 +16,25 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayWindowKind {
+    Main,
+    Mini,
+    Chat,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum UiCommand {
     ShowMain(Option<String>),
+    MinimizeToTray,
     ToggleMini { url: String, show_only: bool },
     HideMini,
+    SyncMiniIfHidden { url: String },
     ToggleChat { url: String, show_only: bool },
     HideChat,
+    ResizeChat(u32),
+    DragWindow(OverlayWindowKind),
     UpdateHotkey(String),
     Quit,
 }

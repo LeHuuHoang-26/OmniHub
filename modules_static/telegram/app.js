@@ -6,8 +6,13 @@
   }
 
   try {
-    const parentTheme = window.parent?.document?.documentElement?.getAttribute("data-theme");
-    syncTelegramTheme(parentTheme || "light");
+    const qsTheme = new URLSearchParams(window.location.search).get("theme");
+    if (qsTheme === "dark" || qsTheme === "light") {
+      syncTelegramTheme(qsTheme);
+    } else {
+      const parentTheme = window.parent?.document?.documentElement?.getAttribute("data-theme");
+      syncTelegramTheme(parentTheme || "light");
+    }
   } catch (_e) {
     syncTelegramTheme("light");
   }

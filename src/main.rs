@@ -142,6 +142,13 @@ fn main() {
             bots_bg.start_autostart_bots().await;
         });
 
+        // Pre-warm MTProto session + dialogs cache shortly after startup
+        let tg_prewarm = state_srv.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tg_prewarm.telegram.prewarm().await;
+        });
+
         // Background resource watchdog (auto-unload OCR & AI after TTL, and check due class notifications)
         let wd_state = state_srv.clone();
         tokio::spawn(async move {
@@ -173,6 +180,23 @@ fn main() {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .unwrap_or_else(|e| panic!("Cannot bind {}: {}", addr, e));
+
+        // Also bind `127.0.0.2` (dedicated Telegram origin/Renderer) and IPv6 `[::1]` (eliminates Windows 2s `*.localhost` fallback stalls)
+        for extra_addr in [format!("127.0.0.2:{}", port), format!("[::1]:{}", port)] {
+            if let Ok(extra_listener) = tokio::net::TcpListener::bind(&extra_addr).await {
+                let app_extra = app.clone();
+                let srv_log = state_srv.clone();
+                let label = extra_addr.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(extra_listener, app_extra).await {
+                        srv_log.log_info(
+                            "omnihub.server",
+                            &format!("Loopback listener {} error: {}", label, e),
+                        );
+                    }
+                });
+            }
+        }
 
         state_srv.log_info("omnihub.server", &format!("OmniHub Rust listening on http://{}", addr));
         if let Err(e) = axum::serve(listener, app).await {

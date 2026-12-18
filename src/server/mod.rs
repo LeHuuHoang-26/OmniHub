@@ -24,6 +24,10 @@ async fn cache_control_middleware(req: Request, next: Next) -> Response {
         .map(|q| q.split('&').any(|kv| kv.starts_with("v=")))
         .unwrap_or(false);
     let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("origin-agent-cluster"),
+        header::HeaderValue::from_static("?1"),
+    );
     if path == "/" || path == "/modules/lumiscan/" || path == "/modules/telegram/" {
         resp.headers_mut().insert(
             header::CACHE_CONTROL,

@@ -115,7 +115,7 @@ async function ensureTabModule(tab) {
   const loaders = {
     lnkscan: () => import("./lnkscan.js?v=15").then((m) => m.initLnkScan(tabCtx)),
     extension: () => import("./extension.js?v=2").then((m) => m.initExtension(tabCtx)),
-    bot: () => import("./bot.js?v=4").then((m) => m.initBot(tabCtx)),
+    bot: () => import("./bot.js?v=5").then((m) => m.initBot(tabCtx)),
     system: () => import("./system.js").then((m) => m.initSystem(tabCtx)),
   };
   const loader = loaders[tab];
@@ -161,7 +161,17 @@ function switchTab(tab) {
   }
   if (tab === "telegram" && !state.loadedIframes.telegram) {
     const fr = $("#frameTelegram");
-    fr.src = fr.dataset.src;
+    const raw = fr.dataset.src || "/modules/telegram/";
+    let tgUrl = raw;
+    try {
+      const u = new URL(raw, window.location.origin);
+      if (u.hostname === "127.0.0.1" || u.hostname === "localhost") {
+        u.hostname = "127.0.0.2";
+      }
+      u.searchParams.set("theme", state.theme || "light");
+      tgUrl = u.toString();
+    } catch (_e) {}
+    fr.src = tgUrl;
     state.loadedIframes.telegram = true;
   }
 

@@ -26,10 +26,11 @@ use tao::window::{Window, WindowBuilder};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/omnihub.png");
 const APP_USER_MODEL_ID: &str = "OmniHub.Desktop.Rust";
+const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-features=RemoveRedirectionBitmap,OriginKeyedProcessesByDefault --autoplay-policy=no-user-gesture-required --site-per-process";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -42,21 +43,45 @@ enum UserEvent {
 const PYWEBVIEW_BRIDGE_JS: &str = r#"
 (function() {
   if (window.pywebview && window.pywebview.api) return;
+  const LOCAL_ORIGIN_RE = /^http:\/\/([a-z0-9-]+\.)?(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?$/i;
+  const isTop = (function() { try { return window.self === window.top; } catch (_e) { return false; } })();
   let seq = 0;
   const pending = new Map();
-  window.__omniRustResolve = function(id, ok, payload) {
-    const p = pending.get(id);
-    if (!p) return;
-    pending.delete(id);
-    if (ok) p.resolve(payload); else p.reject(new Error(String(payload || 'IPC error')));
-  };
+  if (isTop) {
+    window.__omniRustResolve = function(id, ok, payload) {
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      if (ok) p.resolve(payload); else p.reject(new Error(String(payload || 'IPC error')));
+    };
+  }
   function callNative(method, args) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
       pending.set(id, { resolve, reject });
-      window.ipc.postMessage(JSON.stringify({ id, method, args: args || {} }));
+      if (isTop) {
+        window.ipc.postMessage(JSON.stringify({ id, method, args: args || {} }));
+      } else {
+        window.top.postMessage({ __omniIpcReq: true, reqId: id, method, args: args || {} }, '*');
+      }
     });
   }
+  window.addEventListener('message', function(e) {
+    const d = e.data;
+    if (!d || typeof d !== 'object') return;
+    if (!LOCAL_ORIGIN_RE.test(e.origin || '')) return;
+    if (isTop && d.__omniIpcReq === true && typeof d.method === 'string') {
+      callNative(d.method, d.args || {}).then(
+        (res) => { if (e.source) e.source.postMessage({ __omniIpcRes: true, reqId: d.reqId, ok: true, payload: res }, e.origin); },
+        (err) => { if (e.source) e.source.postMessage({ __omniIpcRes: true, reqId: d.reqId, ok: false, payload: String(err && err.message ? err.message : err || 'IPC error') }, e.origin); }
+      );
+    } else if (!isTop && d.__omniIpcRes === true) {
+      const p = pending.get(d.reqId);
+      if (!p) return;
+      pending.delete(d.reqId);
+      if (d.ok) p.resolve(d.payload); else p.reject(new Error(String(d.payload || 'IPC error')));
+    }
+  });
   const api = {
     pick_folder: (initDir) => callNative('pick_folder', { init_dir: initDir || '' }),
     pick_files: (arg1, arg2) => {
@@ -103,11 +128,20 @@ fn parse_local_http_url(url: &str) -> Option<(SocketAddr, String)> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let addr: SocketAddr = host_port.parse().ok()?;
-    if !addr.ip().is_loopback() {
+    if let Ok(addr) = host_port.parse::<SocketAddr>() {
+        if addr.ip().is_loopback() {
+            return Some((addr, path_part.to_string()));
+        }
         return None;
     }
-    Some((addr, path_part.to_string()))
+    let (host, port_str) = host_port.rsplit_once(':')?;
+    let host_l = host.to_ascii_lowercase();
+    if host_l == "localhost" || host_l.ends_with(".localhost") {
+        let port: u16 = port_str.parse().ok()?;
+        let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().ok()?;
+        return Some((addr, path_part.to_string()));
+    }
+    None
 }
 
 /// Non-blocking localhost probe to avoid flashing Mini-Player when no media track is loaded.
@@ -411,6 +445,8 @@ fn spawn_overlay_slot(
     let px_ipc = proxy.clone();
 
     let wv = WebViewBuilder::with_web_context(web_ctx)
+        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .with_autoplay(true)
         .with_url(url)
         .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
         .with_ipc_handler(move |req| {
@@ -616,6 +652,8 @@ pub fn run_desktop_shell(
     let ipc_state = state.clone();
 
     let main_wv = WebViewBuilder::with_web_context(&mut web_ctx)
+        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .with_autoplay(true)
         .with_url(&main_url)
         .with_initialization_script(PYWEBVIEW_BRIDGE_JS)
         .with_ipc_handler(move |req| {

@@ -12,12 +12,43 @@ function getExtBadge(filePath) {
 const ICON_EXPAND = '<svg class="bot-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
 const ICON_SHRINK = '<svg class="bot-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
 
+function isolateBotUrl(rawUrl, botId) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean) return clean;
+  try {
+    const u = new URL(clean, window.location.origin);
+    if (u.hostname === "127.0.0.1" || u.hostname === "localhost") {
+      const slug =
+        String(botId || "bot")
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 24) || "app";
+      u.hostname = `bot-${slug}.localhost`;
+      return u.toString();
+    }
+    return u.toString();
+  } catch (_e) {
+    return clean;
+  }
+}
+
 function postBotPane(botId, pane) {
   if (!botId) return;
   const fr = document.querySelector(`iframe.bot-view-frame[data-bot-id="${CSS.escape(botId)}"]`);
   if (!fr || !fr.contentWindow) return;
   try {
     fr.contentWindow.postMessage({ type: "omnihub-bot-pane", pane }, "*");
+  } catch (_e) {}
+}
+
+function postBotVisibility(fr, visible) {
+  if (!fr || !fr.contentWindow) return;
+  const nextFlag = visible ? "1" : "0";
+  if (fr.dataset.hubVisible === nextFlag) return;
+  fr.dataset.hubVisible = nextFlag;
+  try {
+    fr.contentWindow.postMessage({ type: visible ? "omnihub-tab-visible" : "omnihub-tab-hidden" }, "*");
   } catch (_e) {}
 }
 
@@ -85,32 +116,40 @@ function syncBotRightPane() {
   const liveUiBots = new Map(
     (state.bots || [])
       .filter((b) => b.running && b.ui && b.ui.view_url)
-      .map((b) => [b.id, b.ui.view_url])
+      .map((b) => [b.id, isolateBotUrl(b.ui.view_url, b.id)])
   );
   Array.from(wrap.querySelectorAll("iframe.bot-view-frame")).forEach((fr) => {
     const bid = fr.dataset.botId;
     if (!bid || !liveUiBots.has(bid)) {
       fr.remove();
     } else {
-      const targetSrc = `${liveUiBots.get(bid)}?theme=${encodeURIComponent(state.theme || "dark")}&pane=${encodeURIComponent(activePane)}`;
-      if (fr.dataset.baseUrl !== liveUiBots.get(bid)) {
-        fr.dataset.baseUrl = liveUiBots.get(bid);
+      const base = liveUiBots.get(bid);
+      const targetSrc = `${base}?theme=${encodeURIComponent(state.theme || "dark")}&pane=${encodeURIComponent(activePane)}`;
+      if (fr.dataset.baseUrl !== base) {
+        fr.dataset.baseUrl = base;
         fr.src = targetSrc;
       }
+      const isVisible = state.activeTab === "bot" && showView && bid === state.selectedBotLogId;
       fr.style.display = showView && bid === state.selectedBotLogId ? "block" : "none";
+      postBotVisibility(fr, isVisible);
     }
   });
   if (showView && active && ui?.view_url && !wrap.querySelector(`iframe.bot-view-frame[data-bot-id="${CSS.escape(active.id)}"]`)) {
+    const isolatedBase = isolateBotUrl(ui.view_url, active.id);
     const fr = document.createElement("iframe");
     fr.className = "bot-view-frame";
     fr.dataset.botId = active.id;
-    fr.dataset.baseUrl = ui.view_url;
+    fr.dataset.baseUrl = isolatedBase;
     fr.allow = "autoplay";
+    const isInitialVisible = state.activeTab === "bot" && showView;
+    fr.dataset.hubVisible = isInitialVisible ? "1" : "0";
     fr.addEventListener("load", () => {
       const curMode = (state.botViewMode || "view") === "queue" ? "queue" : "view";
       postBotPane(active.id, curMode);
+      fr.dataset.hubVisible = "";
+      postBotVisibility(fr, state.activeTab === "bot" && (state.botViewMode || "view") !== "log" && state.selectedBotLogId === active.id);
     });
-    fr.src = `${ui.view_url}?theme=${encodeURIComponent(state.theme || "dark")}&pane=${encodeURIComponent(activePane)}`;
+    fr.src = `${isolatedBase}?theme=${encodeURIComponent(state.theme || "dark")}&pane=${encodeURIComponent(activePane)}`;
     wrap.appendChild(fr);
   }
   if (showView && active) {
@@ -585,9 +624,15 @@ export function initBot(ctx) {
 
   return {
     onEnter() {
+      syncBotRightPane();
       refreshBots(true, ctx);
       refreshBotLogs();
       hydrateOverlayConfig();
+    },
+    onLeave() {
+      document.querySelectorAll("iframe.bot-view-frame").forEach((fr) => {
+        postBotVisibility(fr, false);
+      });
     },
     poll() {
       refreshBots(false, ctx);

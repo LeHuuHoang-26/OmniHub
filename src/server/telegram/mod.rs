@@ -124,9 +124,12 @@ pub struct TelegramState {
     events_tx: broadcast::Sender<SseEventMsg>,
     dialog_cache: AsyncMutex<HashMap<i64, Chat>>,
     dialog_list_cache: AsyncMutex<Option<(Instant, Vec<CachedDialog>)>>,
+    dialogs_fetch_lock: AsyncMutex<()>,
+    cached_auth: AsyncMutex<Option<(Instant, Value)>>,
     msg_cache: AsyncMutex<HashMap<(i64, i32), (Instant, Message)>>,
     dc_cache: Arc<StdMutex<HashMap<String, i32>>>,
     dl_sem: Arc<Semaphore>,
+    thumb_sem: Arc<Semaphore>,
 }
 
 impl TelegramState {
@@ -155,9 +158,12 @@ impl TelegramState {
             events_tx: tx,
             dialog_cache: AsyncMutex::new(HashMap::new()),
             dialog_list_cache: AsyncMutex::new(None),
+            dialogs_fetch_lock: AsyncMutex::new(()),
+            cached_auth: AsyncMutex::new(None),
             msg_cache: AsyncMutex::new(HashMap::new()),
             dc_cache: Arc::new(StdMutex::new(HashMap::new())),
             dl_sem: Arc::new(Semaphore::new(max_conc)),
+            thumb_sem: Arc::new(Semaphore::new(4)),
         }
     }
 
@@ -215,6 +221,16 @@ impl TelegramState {
     }
 
     async fn load_or_refresh_dialogs(&self, client: &Client, force_refresh: bool) -> Vec<CachedDialog> {
+        if !force_refresh {
+            let guard = self.dialog_list_cache.lock().await;
+            if let Some((ts, ref list)) = *guard {
+                if ts.elapsed() < Duration::from_secs(60) && !list.is_empty() {
+                    return list.clone();
+                }
+            }
+        }
+
+        let _fetch_guard = self.dialogs_fetch_lock.lock().await;
         if !force_refresh {
             let guard = self.dialog_list_cache.lock().await;
             if let Some((ts, ref list)) = *guard {
@@ -332,7 +348,20 @@ impl TelegramState {
         self.fetch_message_fresh(client, chat_id, msg_id).await
     }
 
+    pub async fn invalidate_auth_cache(&self) {
+        *self.cached_auth.lock().await = None;
+    }
+
     pub async fn get_auth_status(&self) -> Value {
+        {
+            let guard = self.cached_auth.lock().await;
+            if let Some((ts, ref val)) = *guard {
+                if ts.elapsed() < Duration::from_secs(60) {
+                    return val.clone();
+                }
+            }
+        }
+
         let cfg = self.load_config();
         let configured = cfg.api_id > 0 && !cfg.api_hash.trim().is_empty();
         let mut connected = self.is_connected();
@@ -362,7 +391,7 @@ impl TelegramState {
         }
 
         // Native Rust grammers-mtproto uses compiled native AES-IGE (equivalent to cryptg)
-        json!({
+        let res = json!({
             "configured": configured,
             "connected": connected,
             "authorized": authorized,
@@ -371,12 +400,30 @@ impl TelegramState {
             "api_id": if cfg.api_id > 0 { json!(cfg.api_id) } else { Value::Null },
             "user": user_info,
             "error": self.last_error.lock().unwrap().clone(),
-        })
+        });
+        if authorized {
+            *self.cached_auth.lock().await = Some((Instant::now(), res.clone()));
+        }
+        res
+    }
+
+    pub async fn prewarm(&self) {
+        let cfg = self.load_config();
+        if cfg.api_id <= 0 || cfg.api_hash.trim().is_empty() || !self.session_path.is_file() {
+            return;
+        }
+        let status = self.get_auth_status().await;
+        if status["authorized"].as_bool().unwrap_or(false) {
+            if let Ok(client) = self.ensure_connected().await {
+                let _ = self.load_or_refresh_dialogs(&client, false).await;
+            }
+        }
     }
 
     pub async fn disconnect(&self) {
         *self.client.lock().await = None;
         *self.connected.lock().unwrap() = false;
+        *self.cached_auth.lock().await = None;
         *self.dialog_list_cache.lock().await = None;
         self.dialog_cache.lock().await.clear();
         self.msg_cache.lock().await.clear();
@@ -1189,6 +1236,7 @@ async fn auth_verify_code(State(st): State<AppState>, Json(p): Json<CodePayload>
     match client.sign_in(&tok, p.code.trim()).await {
         Ok(_) => {
             let _ = client.session().save_to_file(&st.telegram.session_path);
+            st.telegram.invalidate_auth_cache().await;
             *st.telegram.dialog_list_cache.lock().await = None;
             Json(json!({
                 "ok": true,
@@ -1230,6 +1278,7 @@ async fn auth_verify_password(State(st): State<AppState>, Json(p): Json<Password
     match client.check_password(pw_tok, p.password.trim()).await {
         Ok(_) => {
             let _ = client.session().save_to_file(&st.telegram.session_path);
+            st.telegram.invalidate_auth_cache().await;
             *st.telegram.dialog_list_cache.lock().await = None;
             Json(json!({
                 "ok": true,
@@ -1489,7 +1538,24 @@ async fn get_msg_thumb(
         .telegram
         .thumbs_dir
         .join(format!("{}_{}.jpg", chat_id, msg_id));
-    if let Ok(bytes) = fs::read(&cache_path) {
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        if bytes.len() > 64 {
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, "private, max-age=86400"),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+
+    let _thumb_permit = match st.telegram.thumb_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
         if bytes.len() > 64 {
             return (
                 [
